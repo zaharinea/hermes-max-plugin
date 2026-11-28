@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import sys
+import time
 import types
 from dataclasses import replace
 
@@ -85,7 +86,12 @@ async def test_whoami_replies_with_user_id(adapter, message_update):
 
 
 @pytest.mark.asyncio
-async def test_whoami_rate_limited(adapter, message_update):
+async def test_whoami_rate_limited_even_just_after_boot(adapter, message_update, monkeypatch):
+    monkeypatch.setattr(
+        sys.modules[type(adapter).__module__],
+        "time",
+        types.SimpleNamespace(monotonic=lambda: 0.0, time=time.time),
+    )
     _capture(adapter)
     await adapter._handle_message_created(message_update(text="/whoami", mid="mid-a", user_id=STRANGER))
     await adapter._handle_message_created(message_update(text="/whoami", mid="mid-b", user_id=STRANGER))

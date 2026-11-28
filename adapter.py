@@ -1727,8 +1727,8 @@ class MaxAdapter(BasePlatformAdapter):
 
     async def _reply_whoami(self, chat_id: str, user_id: str) -> None:
         now = time.monotonic()
-        last = self._reveal_last.get(user_id, 0.0)
-        if now - last < self._settings.reveal_cooldown:
+        last = self._reveal_last.get(user_id)
+        if last is not None and now - last < self._settings.reveal_cooldown:
             return
         self._reveal_last[user_id] = now
         if len(self._reveal_last) > 500:
