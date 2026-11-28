@@ -7,7 +7,7 @@ import json
 import httpx
 import pytest
 
-from api import MaxApi, MaxApiError
+from max_platform.api import MaxApi, MaxApiError
 
 
 def make_api(handler):

@@ -8,13 +8,20 @@ downloaded by the bot.
 
 from __future__ import annotations
 
+import asyncio
 import mimetypes
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
 
+MAX_OUTBOUND_BYTES = 50 * 1024 * 1024
+_OUTBOUND_SUFFIXES = {
+    "image": {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic"},
+    "video": {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"},
+    "audio": {".ogg", ".oga", ".mp3", ".m4a", ".wav", ".opus", ".flac"},
+}
 _KINDS = {"image", "video", "audio", "voice", "file"}
 _AUDIO_KINDS = {"audio", "voice"}
 _MEDIA_CONTAINERS = {"voice": "audio", "audio": "audio", "video": "video", "image": "image", "file": "file"}
@@ -50,9 +57,38 @@ class Attachment:
     mime: str = ""
     transcription: str = ""
 
-    @property
-    def is_image(self) -> bool:
-        return self.kind == "image"
+
+class UploadTooLarge(ValueError):
+    """The local file exceeds the MAX upload limit."""
+
+
+def kind_for_suffix(suffix: str) -> str:
+    normalized = suffix.lower()
+    return next((kind for kind, suffixes in _OUTBOUND_SUFFIXES.items() if normalized in suffixes), "file")
+
+
+async def upload_file(
+    api: Any, path: Path, *, kind: str | None = None, filename: str | None = None
+) -> dict[str, Any] | None:
+    if not path.is_file():
+        raise FileNotFoundError(path)
+
+    def read() -> bytes:
+        if path.stat().st_size > MAX_OUTBOUND_BYTES:
+            raise UploadTooLarge
+        with path.open("rb") as file:
+            data = file.read(MAX_OUTBOUND_BYTES + 1)
+        if len(data) > MAX_OUTBOUND_BYTES:
+            raise UploadTooLarge
+        return data
+
+    return await upload_attachment(
+        api,
+        data=await asyncio.to_thread(read),
+        kind=kind or kind_for_suffix(path.suffix),
+        filename=filename or path.name,
+        mime=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+    )
 
 
 def _payload(item: dict[str, Any]) -> dict[str, Any]:
@@ -180,8 +216,14 @@ async def download_attachment(
         headers["Authorization"] = token
     if not url:
         return None
+    return await download_bytes(client, url, max_bytes=max_bytes, headers=headers or None)
+
+
+async def download_bytes(
+    client: httpx.AsyncClient, url: str, *, max_bytes: int, headers: dict[str, str] | None = None
+) -> bytes | None:
     try:
-        async with client.stream("GET", url, headers=headers or None, timeout=60.0) as response:
+        async with client.stream("GET", url, headers=headers, timeout=60.0) as response:
             if response.status_code >= 400:
                 return None
             declared = response.headers.get("Content-Length")
@@ -199,22 +241,13 @@ async def download_attachment(
         return None
 
 
-def _parse_upload_response(payload: dict[str, Any], fallback_token: str) -> Optional[dict[str, Any]]:
+def _parse_upload_response(payload: dict[str, Any], fallback_token: str) -> dict[str, Any] | str | None:
     if "photos" in payload and isinstance(payload["photos"], dict):
         return {"type": "image", "payload": {"photos": payload["photos"]}}
     token = str(payload.get("token") or fallback_token or "")
     if not token:
         return None
     return token
-
-
-def _parse_xml(text: str) -> bool:
-    try:
-        root = ET.fromstring(text)
-    except ET.ParseError:
-        return False
-    retval = root.findtext("retval")
-    return str(retval or "").strip() in {"1", "true", "True"}
 
 
 async def upload_attachment(

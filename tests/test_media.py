@@ -2,7 +2,31 @@
 
 from __future__ import annotations
 
-from media import collect_attachments, collect_media_any
+import pytest
+
+from max_platform import media
+from max_platform.media import collect_attachments, collect_media_any
+
+
+def test_kind_detection():
+    assert media.kind_for_suffix(".JPG") == "image"
+    assert media.kind_for_suffix(".mp4") == "video"
+    assert media.kind_for_suffix(".ogg") == "audio"
+    assert media.kind_for_suffix(".pdf") == "file"
+
+
+@pytest.mark.asyncio
+async def test_file_is_rejected_before_requesting_an_upload_slot(tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "MAX_OUTBOUND_BYTES", 3)
+    path = tmp_path / "image.jpg"
+    path.write_bytes(b"abcd")
+
+    class Api:
+        async def create_upload(self, kind):
+            pytest.fail("File above the limit must never reach the upload API")
+
+    with pytest.raises(media.UploadTooLarge):
+        await media.upload_file(Api(), path)
 
 
 def test_audio_type_maps_to_voice_pipeline():

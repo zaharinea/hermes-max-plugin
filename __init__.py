@@ -1,14 +1,12 @@
-"""MAX (max.ru) platform plugin entry point.
+"""MAX (max.ru) platform plugin entry point."""
 
-Keep this module light: the adapter is imported lazily so the plugin stays
-cheap to discover. When the directory is imported outside a package context
-(some test collectors do that), ``register`` is simply unavailable instead of
-failing the whole import.
-"""
+from typing import Any
 
-if __package__:
-    from .adapter import register
-else:  # pragma: no cover - tooling imports the file as a top-level module
-    register = None  # type: ignore[assignment]
+
+def register(ctx: Any) -> None:
+    from .max_platform.registration import register as register_max
+
+    register_max(ctx)
+
 
 __all__ = ["register"]

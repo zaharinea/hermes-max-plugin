@@ -1,0 +1,212 @@
+"""Exercise the installed plugin through the real Hermes runtime and a fake MAX API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+import hermes_yaml
+import httpx
+import pytest
+from gateway.config import Platform, load_gateway_config
+from gateway.platform_registry import platform_registry
+from gateway.platforms.event import MessageType
+from hermes_cli.plugins import get_plugin_manager
+
+CHAT_ID = "333333333"
+USER_ID = "111111111"
+TOKEN = "test-max-token"
+
+
+@pytest.fixture
+def installed_max(tmp_path):
+    home = tmp_path / "hermes"
+    plugin = home / "plugins" / "max-platform"
+    plugin.mkdir(parents=True)
+    bundled = home / "bundled"
+    bundled.mkdir()
+    source = Path(__file__).resolve().parents[1]
+    for name in ("__init__.py", "plugin.yaml"):
+        shutil.copy2(source / name, plugin / name)
+    shutil.copytree(
+        source / "max_platform", plugin / "max_platform", ignore=shutil.ignore_patterns("__pycache__")
+    )
+
+    # Hermes can write environment values while bridging YAML to gateway config.
+    with patch.dict(os.environ):
+        for key in tuple(os.environ):
+            if key.startswith("MAX_"):
+                del os.environ[key]
+        os.environ.update(
+            HERMES_HOME=str(home),
+            HERMES_BUNDLED_PLUGINS=str(bundled),
+            HERMES_ENABLE_PROJECT_PLUGINS="0",
+            HERMES_GATEWAY_LOCK_DIR=str(home / "gateway-locks"),
+        )
+        config_path = home / "config.yaml"
+        config_path.write_text("plugins:\n  enabled: [max-platform]\n", encoding="utf-8")
+        manager = get_plugin_manager()
+        try:
+            yield config_path
+        finally:
+            manager.unload()
+
+
+@pytest.fixture
+def env_max(installed_max, monkeypatch):
+    monkeypatch.setenv("MAX_BOT_TOKEN", TOKEN)
+    monkeypatch.setenv("MAX_ALLOWED_USERS", USER_ID)
+    monkeypatch.setenv("MAX_HOME_CHANNEL", CHAT_ID)
+    return load_gateway_config()
+
+
+def test_env_discovers_and_enables_installed_max(env_max):
+    platform = Platform("max")
+    assert platform in env_max.get_connected_platforms()
+    config = env_max.platforms[platform]
+    assert config.enabled
+    assert config.extra["token"] == TOKEN
+    assert config.home_channel.chat_id == CHAT_ID
+
+    entry = platform_registry.get("max")
+    assert entry is not None
+    assert entry.allowed_users_env == "MAX_ALLOWED_USERS"
+    assert entry.cron_deliver_env_var == "MAX_HOME_CHANNEL"
+    assert entry.standalone_sender_fn is not None
+
+
+def test_env_credentials_do_not_enable_an_unapproved_plugin(installed_max, monkeypatch):
+    installed_max.write_text("plugins:\n  enabled: []\n", encoding="utf-8")
+    monkeypatch.setenv("MAX_BOT_TOKEN", TOKEN)
+
+    config = load_gateway_config()
+
+    assert "max" not in {platform.value for platform in config.get_connected_platforms()}
+    assert platform_registry.get("max") is None
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_yaml_platform_enablement(installed_max, monkeypatch, enabled):
+    installed_max.write_text(
+        hermes_yaml.safe_dump(
+            {
+                "plugins": {"enabled": ["max-platform"]},
+                "gateway": {
+                    "platforms": {
+                        "max": {
+                            "enabled": enabled,
+                            "extra": {"token": TOKEN, "allowed_users": [USER_ID], "format": "plain"},
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    if not enabled:
+        monkeypatch.setenv("MAX_BOT_TOKEN", "env-token")
+    config = load_gateway_config()
+    platform = Platform("max")
+    assert config.platforms[platform].enabled is enabled
+    assert (platform in config.get_connected_platforms()) is enabled
+    if enabled:
+        adapter = platform_registry.create_adapter("max", config.platforms[platform])
+        assert adapter is not None and adapter.config.extra["format"] == "plain"
+
+
+@pytest.mark.asyncio
+async def test_gateway_handles_max_update_and_sends_formatted_reply(
+    env_max, installed_max, message_update, monkeypatch
+):
+    adapter = platform_registry.create_adapter("max", env_max.platforms[Platform("max")])
+    assert adapter is not None
+    now_ms = int(time.time() * 1000)
+    allowed = message_update(ts=now_ms, mid="allowed")
+    denied = message_update(ts=now_ms, mid="denied", user_id=222222222)
+    next_marker = asyncio.get_running_loop().create_future()
+    delivered = asyncio.Event()
+    events = []
+    sent = []
+
+    async def run_turn(event):
+        events.append(event)
+        return "Use `value`.\n\n```python\nprint('<value>')\n```"
+
+    async def max_api(request):
+        assert request.headers["authorization"] == TOKEN
+        route = (request.method, request.url.path)
+        if route == ("GET", "/me"):
+            return httpx.Response(200, json={"user_id": 999000111})
+        if route == ("GET", "/updates"):
+            marker = request.url.params.get("marker")
+            if marker is None:
+                return httpx.Response(200, json={"updates": [denied, allowed, allowed], "marker": 42})
+            next_marker.set_result(marker)
+            await asyncio.Future()  # The adapter cancels the outstanding long poll on disconnect.
+        if route == ("POST", "/messages"):
+            sent.append((request.url.params["chat_id"], json.loads(request.content)))
+            delivered.set()
+            return httpx.Response(200, json={"message": {"body": {"mid": "reply-1"}}})
+        if route in {("PATCH", "/me/commands"), ("POST", f"/chats/{CHAT_ID}/actions")}:
+            return httpx.Response(200, json={})
+        pytest.fail(f"Unexpected MAX call: {route}")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(max_api))
+    monkeypatch.setattr(sys.modules[type(adapter).__module__], "new_http_client", lambda **kwargs: client)
+    adapter.set_message_handler(run_turn)
+    try:
+        assert await adapter.connect()
+        await asyncio.wait_for(delivered.wait(), timeout=5)
+        assert await asyncio.wait_for(next_marker, timeout=5) == "42"
+    finally:
+        await adapter.disconnect()
+    assert client.is_closed
+    assert len(events) == 1
+    event = events[0]
+    assert event.message_type == MessageType.TEXT
+    assert event.text == allowed["message"]["body"]["text"]
+    assert event.source.platform == Platform("max")
+    assert event.source.chat_id == CHAT_ID
+    assert event.source.user_id == USER_ID
+    assert event.message_id == "allowed"
+    assert len(sent) == 1
+    chat_id, payload = sent[0]
+    assert chat_id == CHAT_ID
+    assert payload["format"] == "html"
+    assert "<code>value</code>" in payload["text"]
+    assert "<pre><code " in payload["text"] and "</code></pre>" in payload["text"]
+    assert "print('&lt;value&gt;')" in payload["text"]
+    state = json.loads((installed_max.parent / "max" / "state.json").read_text(encoding="utf-8"))
+    assert state["marker"] == 42
+    assert [key for key, _timestamp in state["recent"]] == ["msg:allowed"]
+
+
+def test_cron_delivers_to_max_home_channel_without_gateway(env_max, monkeypatch):
+    from cron.scheduler_delivery import _deliver_result
+
+    entry = platform_registry.get("max")
+    assert entry is not None and entry.standalone_sender_fn is not None
+    sent = []
+
+    def max_api(request):
+        assert request.method == "POST" and request.url.path == "/messages"
+        assert request.headers["authorization"] == TOKEN
+        sent.append((request.url.params["chat_id"], json.loads(request.content)["text"]))
+        return httpx.Response(200, json={"message": {"body": {"mid": "cron-1"}}})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(max_api))
+    monkeypatch.setattr(
+        sys.modules[entry.standalone_sender_fn.__module__], "new_http_client", lambda **kwargs: client
+    )
+    error = _deliver_result({"id": "compat-cron", "name": "Compat test", "deliver": "max"}, "cron result")
+    assert error is None
+    assert len(sent) == 1
+    chat_id, text = sent[0]
+    assert chat_id == CHAT_ID and "cron result" in text
+    assert client.is_closed

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import itertools
 import sys
+import time
 import types
+from dataclasses import replace
 
 import pytest
 
-from api import MaxApiError
+from max_platform.api import MaxApiError
 
 ALLOWED = 111111111
 STRANGER = 222222222
@@ -25,17 +27,23 @@ def _capture(adapter):
     return events
 
 
-def _callback_update(payload, *, user_id=ALLOWED, callback_id="cb-1", mid="mid-9"):
+def _callback_update(payload, *, user_id=ALLOWED, callback_id="cb-1", mid="mid-9", chat_type="dialog"):
     return {
         "update_type": "message_callback",
         "timestamp": 1794725471000,
         "user": {"user_id": user_id},
         "callback": {"callback_id": callback_id, "payload": payload},
         "message": {
-            "recipient": {"chat_id": CHAT, "chat_type": "dialog", "user_id": 999000111},
+            "recipient": {"chat_id": CHAT, "chat_type": chat_type, "user_id": 999000111},
             "body": {"mid": mid, "text": "card"},
         },
     }
+
+
+@pytest.fixture
+def shared_adapter(adapter):
+    adapter._settings = replace(adapter._settings, allowed_users=frozenset({str(ALLOWED), str(STRANGER)}))
+    return adapter
 
 
 @pytest.mark.asyncio
@@ -79,7 +87,12 @@ async def test_whoami_replies_with_user_id(adapter, message_update):
 
 
 @pytest.mark.asyncio
-async def test_whoami_rate_limited(adapter, message_update):
+async def test_whoami_rate_limited_even_just_after_boot(adapter, message_update, monkeypatch):
+    monkeypatch.setattr(
+        sys.modules[type(adapter).__module__],
+        "time",
+        types.SimpleNamespace(monotonic=lambda: 0.0, time=time.time),
+    )
     _capture(adapter)
     await adapter._handle_message_created(message_update(text="/whoami", mid="mid-a", user_id=STRANGER))
     await adapter._handle_message_created(message_update(text="/whoami", mid="mid-b", user_id=STRANGER))
@@ -146,6 +159,55 @@ async def test_partial_send_marks_overflow(adapter):
     assert result.success is False
     assert result.raw_response["partial_overflow"] is True
     assert result.raw_response["delivered_chunks"] == 1
+    remaining = list(result.raw_response["undelivered_chunks"])
+    adapter._api.send_message = original
+
+    resumed = await adapter._resume_partial_send(str(CHAT), result, reply_to=None, metadata=None)
+
+    assert resumed.success
+    assert [message["text"] for message in adapter._api.sent[1:]] == remaining
+    assert resumed.continuation_message_ids[0] == "mid-1"
+
+
+@pytest.mark.asyncio
+async def test_partial_send_without_message_id_cannot_be_replayed(adapter, monkeypatch):
+    replies = iter([{}, MaxApiError(429, None, "rate limit", retryable=True)])
+
+    async def send_message(**kwargs):
+        reply = next(replies)
+        if isinstance(reply, MaxApiError):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(adapter._api, "send_message", send_message)
+
+    result = await adapter.send(str(CHAT), "слово " * 2000)
+
+    assert not result.success
+    assert result.raw_response["partial_overflow"] is True
+    assert result.raw_response["delivered_chunks"] == 1
+    assert await adapter._resume_partial_send(str(CHAT), result, reply_to=None, metadata=None) is None
+
+
+@pytest.mark.parametrize("uploaded", [True, False])
+@pytest.mark.asyncio
+async def test_media_only_replies_do_not_expose_local_paths(adapter, monkeypatch, uploaded):
+    attachment = {"type": "file", "payload": {"token": "uploaded-file"}}
+
+    async def upload_path(path):
+        assert path == "/tmp/export.txt"
+        return attachment if uploaded else None
+
+    monkeypatch.setattr(adapter, "_upload_path", upload_path)
+
+    result = await adapter.send(str(CHAT), "MEDIA:/tmp/export.txt")
+
+    assert result.success is uploaded
+    if uploaded:
+        assert adapter._api.sent[0]["text"] == ""
+        assert adapter._api.sent[0]["attachments"] == [attachment]
+    else:
+        assert adapter._api.sent == []
 
 
 @pytest.mark.asyncio
@@ -165,12 +227,17 @@ async def test_edit_and_delete(adapter):
 
 @pytest.mark.asyncio
 async def test_approval_callback_resolves_with_request_id(adapter, monkeypatch):
+    from tools import approval
+
     calls = []
-    module = types.ModuleType("tools.approval")
-    module.resolve_gateway_approval_card = lambda session, choice, request_id: (
-        calls.append((session, choice, request_id)) or 1
-    )
-    monkeypatch.setitem(sys.modules, "tools.approval", module)
+
+    def resolve(session, choice, request_id, **kwargs):
+        calls.append((session, choice, request_id))
+        if kwargs:
+            assert kwargs == {"actor_id": str(ALLOWED), "extra": adapter.config.extra}
+        return 1
+
+    monkeypatch.setattr(approval, "resolve_gateway_approval_card", resolve)
 
     token = adapter._callbacks.put("approval", chat_id=str(CHAT), session_key="s1", request_id="req-1")
     await adapter._handle_message_callback(_callback_update(f"mx:{token}:once"))
@@ -182,6 +249,87 @@ async def test_approval_callback_resolves_with_request_id(adapter, monkeypatch):
     await adapter._handle_message_callback(_callback_update(f"mx:{token}:always", callback_id="cb-2"))
     assert len(calls) == 1
     assert "устарела" in adapter._api.answers[-1]["notification"].lower()
+
+
+@pytest.mark.asyncio
+async def test_approval_card_respects_requester_and_shows_whole_command(shared_adapter, monkeypatch):
+    pytest.importorskip("gateway.approval_actor")
+    from tools import approval
+    from tools.approval_gateway_wait import _ApprovalEntry
+
+    if not hasattr(approval, "restrict_gateway_approval_card_to_deny"):
+        pytest.skip("Hermes does not check whether approval cards show the full command")
+    adapter = shared_adapter
+    adapter.config.extra["group_allow_admin_from"] = "987654321"
+    command = "echo " + "x" * 3300 + " end"
+    pending = _ApprovalEntry({"request_id": "approval-1", "command": command})
+    pending.authority = {"requester_id": str(ALLOWED), "chat_type": "group", "approvers": []}
+    monkeypatch.setitem(approval._gateway_queues, "approval-session", [pending])
+
+    result = await adapter.send_exec_approval(
+        str(CHAT),
+        command,
+        "approval-session",
+        description="Review " + "y" * 2000,
+        allow_session=False,
+        request_id="approval-1",
+    )
+    assert result.success
+    sent = adapter._api.sent[-1]
+    assert len(sent["text"]) <= adapter.MAX_MESSAGE_LENGTH
+    assert not pending.card_deny_only
+    assert command in sent["text"] or any(" end" in item["text"] for item in adapter._api.sent[:-1])
+    payload = sent["attachments"][0]["payload"]["buttons"][0][0]["payload"]
+    assert payload.endswith(":once")
+
+    await adapter._handle_message_callback(_callback_update(payload, user_id=STRANGER, chat_type="chat"))
+    assert pending.result is None
+    await adapter._handle_message_callback(
+        _callback_update(
+            payload.removesuffix(":once") + ":always", callback_id="cb-invalid", chat_type="chat"
+        )
+    )
+    assert pending.result is None
+    await adapter._handle_message_callback(
+        _callback_update(payload, callback_id="cb-owner", chat_type="chat")
+    )
+    assert pending.result == "once"
+
+
+@pytest.mark.asyncio
+async def test_clarify_card_respects_requester(shared_adapter):
+    actor = pytest.importorskip("gateway.approval_actor")
+    from tools import clarify_gateway
+
+    if not hasattr(actor, "clarify_refusal"):
+        pytest.skip("Hermes does not check clarify requester authority")
+    adapter = shared_adapter
+    pending = clarify_gateway.register(
+        "test-clarify",
+        "clarify-session",
+        "Choose",
+        ["да"],
+        authority={"requester_id": str(ALLOWED), "chat_type": "group", "approvers": []},
+    )
+    try:
+        await adapter.send_clarify(str(CHAT), "Choose", ["да"], "test-clarify", "clarify-session")
+        rows = adapter._api.sent[-1]["attachments"][0]["payload"]["buttons"]
+        await adapter._handle_message_callback(
+            _callback_update(rows[-1][0]["payload"], user_id=STRANGER, chat_type="chat")
+        )
+        assert not pending.awaiting_text
+        await adapter._handle_message_callback(
+            _callback_update(
+                rows[0][0]["payload"], user_id=STRANGER, callback_id="cb-foreign-answer", chat_type="chat"
+            )
+        )
+        assert pending.response is None
+        await adapter._handle_message_callback(
+            _callback_update(rows[0][0]["payload"], callback_id="cb-owner", chat_type="chat")
+        )
+        assert pending.response == "да"
+    finally:
+        clarify_gateway.clear_session("clarify-session")
 
 
 @pytest.mark.asyncio
@@ -312,6 +460,36 @@ async def test_model_picker_scope_step(adapter):
 
 
 @pytest.mark.asyncio
+async def test_model_picker_keeps_opener_across_cards(shared_adapter):
+    actor = pytest.importorskip("gateway.approval_actor")
+    if not hasattr(actor, "opener_authority"):
+        pytest.skip("Hermes does not check picker opener authority")
+    adapter = shared_adapter
+    selected = []
+
+    async def on_select(chat_id, model, provider):
+        selected.append((chat_id, model, provider))
+
+    on_select.prompt_authority = actor.opener_authority(
+        types.SimpleNamespace(user_id=str(ALLOWED), source=types.SimpleNamespace(chat_type="group"))
+    )
+    providers = [{"slug": "p1", "name": "Provider 1", "models": ["m1"]}]
+    await adapter.send_model_picker(str(CHAT), providers, "", "", "s1", on_select)
+    card = adapter._api.sent[-1]
+    for i in range(3):
+        payload = card["attachments"][0]["payload"]["buttons"][0][0]["payload"]
+        await adapter._handle_message_callback(
+            _callback_update(payload, user_id=STRANGER, callback_id=f"cb-foreign-{i}", chat_type="chat")
+        )
+        assert adapter._api.answers[-1]["message"] is None
+        await adapter._handle_message_callback(
+            _callback_update(payload, callback_id=f"cb-owner-{i}", chat_type="chat")
+        )
+        card = adapter._api.answers[-1]["message"]
+    assert selected == [(str(CHAT), "m1", "p1")]
+
+
+@pytest.mark.asyncio
 async def test_reasoning_choice_has_scope_step(adapter):
     applied = []
 
@@ -346,7 +524,7 @@ async def test_reasoning_choice_has_scope_step(adapter):
 
 @pytest.mark.asyncio
 async def test_model_picker_paginates_providers_and_models(adapter):
-    from adapter import _MAX_MODELS_PER_PAGE, _MAX_PROVIDERS_PER_PAGE
+    from max_platform.adapter import _MAX_MODELS_PER_PAGE, _MAX_PROVIDERS_PER_PAGE
 
     async def on_select(*_args):
         return "ok"
@@ -402,12 +580,3 @@ def test_menu_commands_are_capped_and_valid(adapter):
     assert len({row["name"] for row in rows}) == len(rows)
     names = {row["name"] for row in rows}
     assert {"status", "new", "stop", "cron", "commands", "sessions", "steer"} <= names
-
-
-def test_kind_detection():
-    from adapter import MaxAdapter
-
-    assert MaxAdapter._kind_for_suffix(".jpg") == "image"
-    assert MaxAdapter._kind_for_suffix(".mp4") == "video"
-    assert MaxAdapter._kind_for_suffix(".ogg") == "audio"
-    assert MaxAdapter._kind_for_suffix(".pdf") == "file"

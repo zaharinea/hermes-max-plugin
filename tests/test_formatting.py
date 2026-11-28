@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from formatting import MAX_TEXT_LENGTH, render_chunks, render_html, split_source
+from max_platform.formatting import MAX_TEXT_LENGTH, render_chunks, render_html, split_source
 
 
 def test_renders_bold_italic_code_link():
@@ -27,6 +27,14 @@ def test_code_fence_becomes_pre():
     assert "<pre>" in html
     assert "</code></pre>" in html
     assert "&lt;x&gt;" in html
+
+
+def test_code_fence_without_language_has_balanced_tags():
+    assert render_html("```\na < b\n```") == "<pre><code>\na &lt; b\n</code></pre>"
+
+
+def test_inline_code_preserves_literal_markdown():
+    assert render_html("**Run `[a] * b * c`**") == "<b>Run <code>&#91;a] &#42; b &#42; c</code></b>"
 
 
 def test_heading_and_bullets():
