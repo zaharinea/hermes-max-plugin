@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
+import inspect
 import logging
 import random
 import re
@@ -44,7 +45,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import MessageDeduplicator
 
 from .api import MaxApi, MaxApiError
-from .callbacks import CallbackRegistry
+from .callbacks import CallbackEntry, CallbackRegistry
 from .formatting import iter_media_refs, render_chunks
 from .httpclient import new_http_client
 from .media import (
@@ -58,6 +59,22 @@ from .media import (
 from .rate_limit import RateLimiter
 from .settings import MaxSettings
 from .state import MaxStateStore
+
+try:
+    from gateway.approval_actor import approval_refusal, refusal_text
+except ModuleNotFoundError as exc:
+    if exc.name != "gateway.approval_actor":
+        raise
+    approval_refusal = refusal_text = None  # Hermes v0.23.0
+
+try:
+    from gateway.approval_actor import clarify_refusal, picker_refusal
+except ImportError:
+    clarify_refusal = picker_refusal = None  # Hermes v0.23.0 and v0.23.1
+
+_APPROVAL_REFUSAL_TAKES_CHOICE = (
+    approval_refusal is not None and "choice" in inspect.signature(approval_refusal).parameters
+)
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +156,7 @@ class MaxAdapter(BasePlatformAdapter):
     splits_long_messages = True
     supports_code_blocks = True
     serial_receive_loop = True
+    _EA_CARD_CAP = MAX_MESSAGE_LENGTH
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config=config, platform=Platform("max"))
@@ -659,13 +677,19 @@ class MaxAdapter(BasePlatformAdapter):
                 logger.info("[max] callback from group %s not in MAX_GROUP_ALLOWED_CHATS", chat_id)
                 await self._answer_callback(callback_id, notification="Недостаточно прав.")
                 return
+        if entry.kind == "approval" and entry.choices is not None and action not in entry.choices:
+            await self._answer_callback(callback_id, notification="Кнопка не распознана.")
+            return
+        if refusal := self._callback_refusal(entry, action, user_id):
+            await self._answer_callback(callback_id, notification=refusal)
+            return
         entry = self._callbacks.pop(token)
         if entry is None:
             await self._answer_callback(callback_id, notification="Кнопка устарела.")
             return
 
         if entry.kind == "approval":
-            await self._resolve_approval(entry, action, callback_id)
+            await self._resolve_approval(entry, action, callback_id, user_id)
         elif entry.kind == "clarify":
             await self._resolve_clarify(entry, action, callback_id)
         elif entry.kind == "choice":
@@ -679,11 +703,35 @@ class MaxAdapter(BasePlatformAdapter):
         else:
             await self._answer_callback(callback_id, notification="Кнопка не распознана.")
 
-    async def _resolve_approval(self, entry: Any, action: str, callback_id: str) -> None:
+    def _callback_refusal(self, entry: CallbackEntry, action: str, user_id: str) -> Optional[str]:
+        if approval_refusal is None or refusal_text is None:
+            return None
+        extra = self.config.extra
+        if entry.kind == "approval":
+            choice = {"choice": action} if _APPROVAL_REFUSAL_TAKES_CHOICE else {}
+            requester = approval_refusal(
+                entry.session_key or "", user_id, request_id=entry.request_id, extra=extra, **choice
+            )
+        elif entry.kind == "clarify":
+            requester = (
+                clarify_refusal(entry.clarify_id or "", user_id, extra=extra) if clarify_refusal else None
+            )
+        else:
+            requester = (
+                picker_refusal(entry.on_choice_selected, user_id, extra=extra) if picker_refusal else None
+            )
+        return refusal_text(requester)[:120] if requester else None
+
+    async def _resolve_approval(
+        self, entry: CallbackEntry, action: str, callback_id: str, user_id: str
+    ) -> None:
         from tools.approval import resolve_gateway_approval_card
 
+        actor = {"actor_id": user_id, "extra": self.config.extra} if approval_refusal is not None else {}
         try:
-            resolved = resolve_gateway_approval_card(entry.session_key or "", action, entry.request_id)
+            resolved = resolve_gateway_approval_card(
+                entry.session_key or "", action, entry.request_id, **actor
+            )
         except Exception as exc:
             logger.warning("[max] approval resolve failed: %s", type(exc).__name__)
             resolved = 0
@@ -751,6 +799,7 @@ class MaxAdapter(BasePlatformAdapter):
                 "scope_choice",
                 chat_id=str(chat_id),
                 user_id=str(user_id) or None,
+                on_choice_selected=callback,
                 extra={
                     "apply": callback,
                     "value": value,
@@ -1243,11 +1292,15 @@ class MaxAdapter(BasePlatformAdapter):
         return {"type": "inline_keyboard", "payload": {"buttons": rows}}
 
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
+        text = prompt.text or prompt.command or ""
+        if len(text) > self.MAX_MESSAGE_LENGTH:
+            return SendResult(success=False, error="MAX approval prompt exceeds the message limit")
         token = self._callbacks.put(
             "approval",
             chat_id=prompt.chat_id,
             session_key=prompt.session_key,
             request_id=prompt.request_id,
+            choices=prompt.choices,
         )
         rows: list[list[dict[str, Any]]] = []
         row: list[dict[str, Any]] = []
@@ -1258,7 +1311,6 @@ class MaxAdapter(BasePlatformAdapter):
                 row = []
         if row:
             rows.append(row)
-        text = (prompt.text or prompt.command or "")[:3500]
         return await self._send_payload(
             prompt.chat_id, text, attachments=[self._keyboard(rows)], raw_text=True
         )
@@ -1335,6 +1387,7 @@ class MaxAdapter(BasePlatformAdapter):
             "model_provider",
             chat_id=state["chat_id"],
             session_key=state.get("session_key"),
+            on_choice_selected=state.get("on_model_selected"),
             extra={**state, "page": page},
         )
         start = page * _MAX_PROVIDERS_PER_PAGE
@@ -1364,6 +1417,7 @@ class MaxAdapter(BasePlatformAdapter):
             "model_choice",
             chat_id=state["chat_id"],
             session_key=state.get("session_key"),
+            on_choice_selected=state.get("on_model_selected"),
             extra={**state, "page": page},
         )
         start = page * _MAX_MODELS_PER_PAGE
@@ -1487,6 +1541,7 @@ class MaxAdapter(BasePlatformAdapter):
             "scope_choice",
             chat_id=entry.chat_id,
             user_id=str(user_id) or None,
+            on_choice_selected=callback,
             extra={
                 "apply": _apply,
                 "value": model,

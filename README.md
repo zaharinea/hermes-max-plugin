@@ -2,7 +2,7 @@
 
 Шлюз мессенджера [MAX](https://max.ru) для [Hermes Agent](https://github.com/NousResearch/hermes-agent):
 long polling, текст, медиа в обе стороны, группы, кнопки подтверждений и белый
-список по `user_id`. Разработан под hermes v0.23.0 (коммит `2bd378ed1b`).
+список по `user_id`. Совместимость проверяется в CI на Hermes Agent v0.23.0 и v0.23.5.
 
 ## Возможности
 
@@ -150,9 +150,18 @@ ruff check .
 python3 -m compileall -q .
 ```
 
-Тесты импортируют `gateway.*` из hermes-agent; полный прогон — на checkout того
-же коммита в отдельном окружении (`scripts/run_tests.sh`, временный
-`HERMES_HOME`). Матрица сквозных проверок — [`docs/e2e-scenarios.md`](docs/e2e-scenarios.md).
+Для полного прогона нужен checkout Hermes Agent на теге `v0.23.5` или `v0.23.0`.
+Из корня плагина укажите путь к Hermes и запустите тесты на его зависимостях:
+
+```sh
+HERMES_REPO="$HOME/Develop/github/hermes-agent"
+uv sync --project "$HERMES_REPO" --python 3.14 --locked --group dev --no-install-project
+HERMES_HOME="$(mktemp -d)" HERMES_REPO="$HERMES_REPO" \
+  "$HERMES_REPO/.venv/bin/python" -m pytest -q
+```
+
+Команда `hermes plugins doctor . --ci` проверяет загрузку и регистрацию плагина.
+Матрица сквозных проверок — [`docs/e2e-scenarios.md`](docs/e2e-scenarios.md).
 
 ## Лицензия
 

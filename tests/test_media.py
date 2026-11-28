@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from media import collect_attachments, collect_media_any
+from max_platform.media import collect_attachments, collect_media_any
 
 
 def test_audio_type_maps_to_voice_pipeline():

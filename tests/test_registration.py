@@ -7,8 +7,8 @@ import inspect
 
 from gateway.platform_registry import PlatformEntry
 from gateway.platforms.base import BasePlatformAdapter
-
-from adapter import MaxAdapter, check_requirements, register, validate_config
+from max_platform import register
+from max_platform.adapter import MaxAdapter, check_requirements, validate_config
 
 
 class FakeCtx:

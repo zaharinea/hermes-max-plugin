@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import pytest
-
-from rate_limit import RateLimiter
+from max_platform.rate_limit import RateLimiter
 
 
 class FakeClock:

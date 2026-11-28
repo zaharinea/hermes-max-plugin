@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import pytest
-
-from formatting import MAX_TEXT_LENGTH, render_chunks, render_html, split_source
+from max_platform.formatting import MAX_TEXT_LENGTH, render_chunks, render_html, split_source
 
 
 def test_renders_bold_italic_code_link():

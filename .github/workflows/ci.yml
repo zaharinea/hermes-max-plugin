@@ -25,6 +25,37 @@ jobs:
       - name: compile
         run: python -m compileall -q .
       - name: tests
-        # Gateway-dependent tests need a hermes-agent checkout; they are
-        # ignored when HERMES_REPO is absent (see tests/conftest.py).
         run: uv run --with pytest --with pytest-asyncio --with httpx python -m pytest -q
+
+  hermes-compat:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: max-plugin
+    strategy:
+      matrix:
+        hermes-version: ["v0.23.0", "v0.23.5"]
+    env:
+      HERMES_REPO: ${{ github.workspace }}/hermes-agent
+      HERMES_HOME: ${{ runner.temp }}/hermes-max-test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: max-plugin
+      - uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ matrix.hermes-version }}
+          path: hermes-agent
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - name: install Hermes dependencies
+        run: uv sync --project "$HERMES_REPO" --locked --group dev --no-install-project
+      - name: test with Hermes gateway
+        run: |
+          "$HERMES_REPO/.venv/bin/python" -m pytest -q
+      - name: check plugin discovery and registration
+        run: |
+          PYTHONPATH="$HERMES_REPO" "$HERMES_REPO/.venv/bin/python" -m hermes_cli.main plugins doctor . --ci

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from callbacks import CallbackRegistry
+from max_platform.callbacks import CallbackRegistry
 
 
 def test_put_pop_single_use():
@@ -35,5 +35,5 @@ def test_capacity_is_bounded():
 def test_ttl_expiry(monkeypatch):
     registry = CallbackRegistry(ttl=1.0)
     token = registry.put("approval", chat_id="1")
-    monkeypatch.setattr("callbacks.time.monotonic", lambda: 1e9)
+    monkeypatch.setattr("max_platform.callbacks.time.monotonic", lambda: 1e9)
     assert registry.pop(token) is None

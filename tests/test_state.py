@@ -6,7 +6,7 @@ import json
 import os
 import time
 
-from state import RECENT_LIMIT, MaxState, MaxStateStore
+from max_platform.state import RECENT_LIMIT, MaxState, MaxStateStore
 
 
 def test_roundtrip(tmp_path):
