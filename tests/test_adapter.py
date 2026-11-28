@@ -113,6 +113,27 @@ async def test_group_requires_mention(adapter, message_update):
     assert len(events) == 1
 
 
+@pytest.mark.parametrize("kind", ["reply", "forward"])
+@pytest.mark.asyncio
+async def test_group_reply_to_bot_is_addressed_and_carries_quote(adapter, message_update, kind):
+    events = _capture(adapter)
+    update = message_update(text="А подробнее?", chat_type="chat")
+    update["message"]["link"] = {
+        "type": kind,
+        "sender": {"user_id": 999000111},
+        "message": {"mid": "quoted-mid", "text": "Прошлый ответ"},
+    }
+
+    await adapter._handle_message_created(update)
+
+    if kind == "reply":
+        assert len(events) == 1
+        assert events[0].reply_to_message_id == "quoted-mid"
+        assert events[0].reply_to_text == "Прошлый ответ"
+    else:
+        assert not events
+
+
 @pytest.mark.asyncio
 async def test_group_chat_allowlist_is_conjunctive(adapter, message_update):
     adapter._settings = type(adapter._settings)(
@@ -143,6 +164,70 @@ async def test_send_splits_and_tracks_continuations(adapter):
     assert len(adapter._api.sent) > 1
     assert result.continuation_message_ids
     assert result.message_id == f"mid-{len(adapter._api.sent)}"
+
+
+@pytest.mark.parametrize("mode", ["first", "all", "off"])
+@pytest.mark.asyncio
+async def test_quote_policy_after_partial_send(adapter, monkeypatch, mode):
+    adapter._reply_to_mode = mode
+    original = adapter._api.send_message
+
+    async def interrupted(**kwargs):
+        if adapter._api.sent:
+            raise MaxApiError(429, "limited", "rate limit", retryable=True)
+        return await original(**kwargs)
+
+    monkeypatch.setattr(adapter._api, "send_message", interrupted)
+    result = await adapter.send(str(CHAT), "x" * 8500, reply_to="source")
+    assert not result.success
+    monkeypatch.setattr(adapter._api, "send_message", original)
+    resumed = await adapter._resume_partial_send(str(CHAT), result, reply_to="source", metadata=None)
+
+    assert resumed.success
+    quote = {"type": "reply", "mid": "source"}
+    assert [message["link"] for message in adapter._api.sent] == {
+        "first": [quote, None, None],
+        "all": [quote] * 3,
+        "off": [None] * 3,
+    }[mode]
+
+
+@pytest.mark.asyncio
+async def test_stream_retries_limited_final_edit_and_tail_without_replaying_delivered_parts(
+    adapter, monkeypatch
+):
+    adapter._reply_to_mode = "all"
+    head = await adapter.send(str(CHAT), "Первая строка", reply_to="source", metadata={"expect_edits": True})
+    original_edit = adapter._api.edit_message
+    original_send = adapter._api.send_message
+    calls = {"edit": 0, "send": 0}
+
+    async def edit(**kwargs):
+        calls["edit"] += 1
+        if calls["edit"] == 1:
+            raise MaxApiError(429, "limited", "wait", retryable=True, retry_after=0)
+        await original_edit(**kwargs)
+
+    async def send(**kwargs):
+        calls["send"] += 1
+        if calls["send"] == 2:
+            raise MaxApiError(429, "limited", "wait", retryable=True, retry_after=0)
+        return await original_send(**kwargs)
+
+    monkeypatch.setattr(adapter._api, "edit_message", edit)
+    monkeypatch.setattr(adapter._api, "send_message", send)
+    body = "a" * 4000 + "b" * 4000 + "c" * 500
+    result = await adapter.edit_message(str(CHAT), head.message_id, body, finalize=True)
+    repeat = await adapter.edit_message(str(CHAT), head.message_id, body, finalize=True)
+
+    assert result.success
+    assert repeat == result
+    assert calls == {"edit": 2, "send": 3}
+    assert len(adapter._api.sent) == 3
+    assert (
+        adapter._api.edits[0]["text"] + "".join(message["text"] for message in adapter._api.sent[1:]) == body
+    )
+    assert all(message["link"] == {"type": "reply", "mid": "source"} for message in adapter._api.sent)
 
 
 @pytest.mark.asyncio

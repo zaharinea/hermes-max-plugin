@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import html
+import re
+
 import pytest
 
 from max_platform.formatting import MAX_TEXT_LENGTH, render_chunks, render_html, split_source
@@ -72,3 +75,27 @@ def test_rendered_html_survives_split_with_tags():
     chunks = render_chunks(source, "html", MAX_TEXT_LENGTH)
     assert all(len(chunk) <= MAX_TEXT_LENGTH for chunk in chunks)
     assert all(chunk.count("<b>") == chunk.count("</b>") for chunk in chunks)
+
+
+@pytest.mark.parametrize("body", ["x\n" * 6500, "<>&" * 2500, "    **<&>**  \n\n" * 1000])
+def test_long_code_keeps_every_character_and_a_closed_tag_in_each_chunk(body):
+    chunks = render_chunks(f"```python\n{body}\n```", "html")
+
+    assert len(chunks) > 1
+    assert all(len(chunk) <= MAX_TEXT_LENGTH for chunk in chunks)
+    parts = [
+        re.fullmatch(r'<pre><code class="language-python">\n(.*)\n</code></pre>', chunk, re.S)
+        for chunk in chunks
+    ]
+    assert all(parts)
+    assert "".join(html.unescape(part[1]) for part in parts) == body
+
+
+@pytest.mark.parametrize("fmt", ["markdown", "plain"])
+def test_long_code_keeps_language_and_content_in_source_formats(fmt):
+    body = "  x  \n\n" * 60 + "a" * 200
+    chunks = render_chunks(f"```python\n{body}\n```", fmt, limit=80)
+
+    assert all(chunk.startswith("```python\n") and chunk.endswith("\n```") for chunk in chunks)
+    assert all(len(chunk) <= 80 for chunk in chunks)
+    assert "".join(chunk.removeprefix("```python\n").removesuffix("\n```") for chunk in chunks) == body

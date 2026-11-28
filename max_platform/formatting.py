@@ -1,22 +1,17 @@
 """HTML rendering and source-level splitting for MAX messages.
 
-MAX accepts ``format: "html"`` and counts the *rendered* text against the 4000
-character limit, so messages are split on the source markdown first and each
-chunk is rendered separately. ``truncate_message`` is deliberately not used: it
-understands Markdown fences, not HTML tags.
+Split fenced code before adding Markdown fences or HTML tags to each message.
+Budget the serialized text, including tags and entities, for the MAX API.
 """
 
 from __future__ import annotations
 
 import html
 import re
-from typing import Iterable
+from typing import Callable, Iterable, Iterator
 
 MAX_TEXT_LENGTH = 4000
-# Leave room for the tags a chunk gains during rendering.
-_HTML_SAFETY = 0.9
-
-_FENCE_RE = re.compile(r"^\s*```")
+_FENCE_RE = re.compile(r"^\s*(`{3,})([^`]*)$")
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.S)
 _ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", re.S)
 _CODE_RE = re.compile(r"`([^`\n]+)`")
@@ -39,110 +34,132 @@ def _render_inline(line: str) -> str:
     return text
 
 
+def _render_line(line: str) -> str:
+    if heading := _HEADING_RE.match(line):
+        return f"<b>{_render_inline(heading.group(2).strip())}</b>"
+    if bullet := _BULLET_RE.match(line):
+        return f"• {_render_inline(bullet.group(1))}"
+    if numbered := _NUMBERED_RE.match(line):
+        return f"{numbered.group(1)}. {_render_inline(numbered.group(2))}"
+    return _render_inline(line)
+
+
+def _blocks(content: str, as_html: bool) -> Iterator[tuple[str, list[str], str]]:
+    """Yield a block's opening, body lines and closing; prose has no wrapper."""
+    opening = closing = fence = ""
+    lines: list[str] = []
+    for line in content.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        marker = _FENCE_RE.match(line)
+        if marker and not fence:
+            if lines:
+                yield "", lines, ""
+                lines = []
+            fence, language = marker.groups()
+            language = language.strip()
+            if as_html:
+                attr = f' class="language-{html.escape(language)}"' if language else ""
+                opening, closing = f"<pre><code{attr}>", "</code></pre>"
+            else:
+                opening, closing = line, fence
+        elif marker and len(marker[1]) >= len(fence) and not marker[2].strip():
+            yield opening, lines, closing
+            opening = closing = fence = ""
+            lines = []
+        else:
+            lines.append(line)
+    if lines or fence:
+        yield opening, lines, closing
+
+
+def _line_renderer(as_html: bool, in_code: bool) -> Callable[[str], str]:
+    if not as_html:
+        return str
+    if in_code:
+        return _escape_code
+    return _render_line
+
+
+def _escape_code(text: str) -> str:
+    return html.escape(text, quote=False)
+
+
+def _wrap(opening: str, body: str, closing: str) -> str:
+    if not opening:
+        return body
+    return f"{opening}\n{body}\n{closing}" if body else f"{opening}\n{closing}"
+
+
 def render_html(content: str) -> str:
-    """Render a markdown-ish chunk as the HTML subset MAX understands."""
-    out: list[str] = []
-    in_fence = False
-    for line in (content or "").splitlines():
-        if _FENCE_RE.match(line):
-            if not in_fence:
-                in_fence = True
-                lang = line.strip()[3:].strip()
-                if lang:
-                    out.append(f'<pre><code class="language-{html.escape(lang)}">')
-                else:
-                    out.append("<pre><code>")
-            else:
-                out.append("</code></pre>")
-                in_fence = False
-            continue
-        if in_fence:
-            out.append(html.escape(line, quote=False))
-            continue
-        heading = _HEADING_RE.match(line)
-        if heading:
-            out.append(f"<b>{_render_inline(heading.group(2).strip())}</b>")
-            continue
-        bullet = _BULLET_RE.match(line)
-        if bullet:
-            out.append(f"• {_render_inline(bullet.group(1))}")
-            continue
-        numbered = _NUMBERED_RE.match(line)
-        if numbered:
-            out.append(f"{numbered.group(1)}. {_render_inline(numbered.group(2))}")
-            continue
-        out.append(_render_inline(line))
-    if in_fence:
-        out.append("</code></pre>")
-    return "\n".join(out)
+    """Render Markdown as the HTML subset MAX understands."""
+    return "\n".join(
+        _wrap(opening, "\n".join(map(_line_renderer(True, bool(opening)), lines)), closing)
+        for opening, lines, closing in _blocks(content or "", True)
+    )
 
 
-def _split_plain(content: str, limit: int) -> list[str]:
-    """Split at paragraph/line boundaries; never inside a fenced block."""
-    if limit <= 0:
-        return [content]
-    chunks: list[str] = []
-    current: list[str] = []
-    size = 0
-    fence_open = False
-
-    def flush() -> None:
-        nonlocal current, size
+def _split_body(lines: list[str], render: Callable[[str], str], limit: int) -> Iterator[str]:
+    """Prefer line breaks and re-render long line fragments before adding markup."""
+    current = ""
+    for index, line in enumerate(lines):
+        newline = "\n" if index < len(lines) - 1 else ""
+        rendered = render(line) + newline
+        if len(current) + len(rendered) <= limit:
+            current += rendered
+            continue
         if current:
-            chunks.append("\n".join(current).rstrip())
-            current = []
-            size = 0
-
-    for line in (content or "").splitlines():
-        line_len = len(line) + 1
-        if _FENCE_RE.match(line):
-            if fence_open:
-                fence_open = False
-            else:
-                # A fence cannot span chunks; start it on a fresh one if needed.
-                if not current:
-                    fence_open = True
-                elif size + line_len > limit:
-                    # close this chunk before the fence, reopen text afterwards
-                    flush()
-                    fence_open = True
+            yield current
+            current = ""
+        # A single line can exceed the budget after HTML escaping. Cut the
+        # source and render each piece, so no tag or entity is sliced in half.
+        while len(rendered) > limit and line:
+            low, high = 1, min(len(line), limit)
+            while low < high:
+                mid = (low + high + 1) // 2
+                if len(render(line[:mid])) <= limit:
+                    low = mid
                 else:
-                    fence_open = True
-        if current and size + line_len > limit and not fence_open:
-            flush()
-        if line_len > limit and len(line) > limit:
-            # A single pathological line: hard-split it.
-            flush()
-            chunks.extend(line[i : i + limit] for i in range(0, len(line), limit))
-            continue
-        current.append(line)
-        size += line_len
-    flush()
-    return chunks or [""]
+                    high = mid - 1
+            yield render(line[:low])
+            line = line[low:]
+            rendered = render(line) + newline
+        current = rendered
+    if current or not lines:
+        yield current
+
+
+def _split_blocks(text: str, limit: int, *, as_html: bool) -> list[str]:
+    chunks: list[str] = []
+    for opening, lines, closing in _blocks(text, as_html):
+        budget = limit - len(opening) - len(closing) - (2 if opening else 0)
+        if budget < 5 and opening:
+            # The language label is optional. Leave space for a code point
+            # escaped as an entity, even with a pathological opening fence.
+            opening, closing = ("<pre><code>", "</code></pre>") if as_html else ("```", "```")
+            budget = limit - len(opening) - len(closing) - 2
+        if budget < (5 if as_html else 1):
+            raise ValueError("message limit is too small for MAX formatting")
+        render = _line_renderer(as_html, bool(opening))
+        for index, piece in enumerate(_split_body(lines, render, budget)):
+            chunk = _wrap(opening, piece, closing)
+            if not chunk.strip():
+                continue
+            # Keep prose and a short code block together when they fit. The
+            # block separator is supplied here; each long fence stands alone.
+            if chunks and index == 0:
+                combined = f"{chunks[-1]}\n{chunk}"
+                if len(combined) <= limit:
+                    chunks[-1] = combined
+                    continue
+            chunks.append(chunk)
+    return chunks
 
 
 def split_source(content: str, limit: int) -> list[str]:
     """Chunk source text without cutting through an open code fence."""
     text = content or ""
-    if len(text) <= limit:
+    if len(text) <= limit or limit <= 0:
         return [text]
-    raw = _split_plain(text, max(1, limit))
-    # Reassemble so that fences stay balanced across the boundary.
-    balanced: list[str] = []
-    carry_open = False
-    for chunk in raw:
-        lines = chunk.splitlines()
-        opens = sum(1 for line in lines if _FENCE_RE.match(line))
-        if carry_open:
-            chunk = "```\n" + chunk
-            opens += 1
-        if opens % 2 == 1:
-            chunk = chunk + "\n```"
-            carry_open = True
-        else:
-            carry_open = False
-        balanced.append(chunk)
-    return balanced
+    return _split_blocks(text, limit, as_html=False) or [""]
 
 
 def render_chunks(content: str, fmt: str, limit: int = MAX_TEXT_LENGTH) -> list[str]:
@@ -153,23 +170,8 @@ def render_chunks(content: str, fmt: str, limit: int = MAX_TEXT_LENGTH) -> list[
     fmt = (fmt or "html").lower()
     if fmt in {"plain", "markdown"}:
         return split_source(text, limit)
-    target = max(64, int(limit * _HTML_SAFETY))
-    chunks = split_source(text, target)
-    rendered: list[str] = []
-    for chunk in chunks:
-        html_chunk = render_html(chunk)
-        if len(html_chunk) <= limit:
-            rendered.append(html_chunk)
-            continue
-        # Shrink the source until the rendered form fits.
-        piece_size = max(64, int(len(chunk) * limit / max(1, len(html_chunk)) * 0.9))
-        for piece in split_source(chunk, piece_size):
-            rendered_piece = render_html(piece)
-            if len(rendered_piece) <= limit:
-                rendered.append(rendered_piece)
-            else:
-                rendered.append(rendered_piece[:limit])
-    return rendered
+    rendered = render_html(text)
+    return [rendered] if len(rendered) <= limit else _split_blocks(text, limit, as_html=True)
 
 
 def iter_media_refs(content: str) -> Iterable[str]:

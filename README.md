@@ -7,10 +7,11 @@ long polling, текст, медиа в обе стороны, группы, к�
 ## Возможности
 
 - Входящие: `GET /updates` с сохранённым `marker`, дедупликация, backoff, watchdog.
-- Исходящие: `POST /messages` с HTML-разметкой и разбиением по 4000 символов.
+- HTML-разметка, включая длинные блоки кода. Каждый фрагмент укладывается в 4000 символов.
+- Ответы с цитатой и постепенное обновление ответа через штатный стриминг Hermes.
 - Медиа: приём `image`/`video`/`audio`/`file`, отправка через `POST /uploads`.
 - Кнопки: подтверждения выполнения команд, clarify, choice picker (`POST /answers`).
-- Группы: ответ только при обращении (упоминание, имя, алиас, reply, `/команда`).
+- Группы: ответ только при обращении (упоминание, имя, алиас, ответ на сообщение бота, `/команда`).
 - Белый список: `MAX_ALLOWED_USERS` — CSV `user_id`; незнакомец получает свой ID
   командой `/whoami`.
 
@@ -18,7 +19,7 @@ long polling, текст, медиа в обе стороны, группы, к�
 
 Понадобятся настроенный [Hermes Agent](https://github.com/NousResearch/hermes-agent), Git и токен бота из
 [кабинета MAX для бизнеса](https://business.max.ru/self). В примерах ниже используется стабильный
-[релиз `v1.0.3`](https://github.com/zaharinea/hermes-max-plugin/releases/tag/v1.0.3).
+[релиз `v1.1.0`](https://github.com/zaharinea/hermes-max-plugin/releases/tag/v1.1.0).
 
 ### 1. Добавьте корневой сертификат
 
@@ -40,7 +41,7 @@ curl -fsSL https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
 Hermes принимает полный SHA коммита. Получите его из тега релиза и установите плагин:
 
 ```sh
-max_plugin_tag=v1.0.3
+max_plugin_tag=v1.1.0
 max_plugin_sha=$(git ls-remote --exit-code https://github.com/zaharinea/hermes-max-plugin.git \
   "refs/tags/$max_plugin_tag" "refs/tags/$max_plugin_tag^{}" | awk 'END { print $1 }')
 test -n "$max_plugin_sha" &&
@@ -73,7 +74,7 @@ hermes gateway status --deep
 Выберите тег в [списке релизов](https://github.com/zaharinea/hermes-max-plugin/releases) и выполните:
 
 ```sh
-max_plugin_tag=v1.0.3
+max_plugin_tag=v1.1.0
 max_plugin_sha=$(git ls-remote --exit-code https://github.com/zaharinea/hermes-max-plugin.git \
   "refs/tags/$max_plugin_tag" "refs/tags/$max_plugin_tag^{}" | awk 'END { print $1 }')
 test -n "$max_plugin_sha" &&
@@ -82,6 +83,25 @@ test -n "$max_plugin_sha" &&
 ```
 
 Настройки, токен и маркер опроса хранятся в профиле Hermes. После обновления повторите проверку запуска.
+
+## Цитаты и стриминг
+
+По умолчанию бот цитирует сообщение пользователя в первом фрагменте ответа. В `config.yaml` профиля Hermes
+можно выбрать `all` для цитаты в каждом фрагменте или `off`, чтобы отключить исходящие цитаты.
+Чтобы видеть ответ по мере генерации, включите штатный стриминг Hermes:
+
+```yaml
+gateway:
+  platforms:
+    max:
+      reply_to_mode: first
+streaming:
+  enabled: true
+  transport: edit
+```
+
+Плагин обновляет первое сообщение на месте. Если ответ длиннее лимита MAX, продолжение приходит после завершения генерации.
+Примените настройки командой `hermes gateway restart`.
 
 ## Переменные
 

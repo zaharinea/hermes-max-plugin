@@ -198,12 +198,15 @@ class MaxApi:
         text: str,
         fmt: Optional[str] = None,
         attachments: Optional[list[dict[str, Any]]] = None,
+        link: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"text": text}
         if fmt in {"html", "markdown"}:
             body["format"] = fmt
         if attachments is not None:
             body["attachments"] = attachments
+        if link:
+            body["link"] = link
         return await self._request("PUT", "/messages", params={"message_id": message_id}, json=body)
 
     async def delete_message(self, *, message_id: str) -> None:
