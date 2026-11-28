@@ -37,7 +37,6 @@ jobs:
         hermes-version: ["v0.23.0", "v0.23.5"]
     env:
       HERMES_REPO: ${{ github.workspace }}/hermes-agent
-      HERMES_HOME: ${{ runner.temp }}/hermes-max-test
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,8 +53,12 @@ jobs:
       - name: install Hermes dependencies
         run: uv sync --project "$HERMES_REPO" --locked --group dev --no-install-project
       - name: test with Hermes gateway
+        env:
+          HERMES_HOME: ${{ runner.temp }}/hermes-max-test
         run: |
           "$HERMES_REPO/.venv/bin/python" -m pytest -q
       - name: check plugin discovery and registration
+        env:
+          HERMES_HOME: ${{ runner.temp }}/hermes-max-doctor
         run: |
           PYTHONPATH="$HERMES_REPO" "$HERMES_REPO/.venv/bin/python" -m hermes_cli.main plugins doctor . --ci
