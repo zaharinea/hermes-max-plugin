@@ -153,6 +153,9 @@ class MaxApi:
     async def get_me(self) -> dict[str, Any]:
         return await self._request("GET", "/me", timeout=30.0)
 
+    async def get_subscriptions(self) -> dict[str, Any]:
+        return await self._request("GET", "/subscriptions")
+
     # -- inbound ----------------------------------------------------------
 
     async def get_updates(self, *, limit: int, timeout: int, marker: Any = None) -> dict[str, Any]:

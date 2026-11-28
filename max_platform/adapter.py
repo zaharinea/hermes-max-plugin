@@ -16,7 +16,6 @@ import inspect
 import logging
 import random
 import re
-import ssl
 import sys
 import time
 import uuid
@@ -40,7 +39,7 @@ from gateway.platforms.helpers import MessageDeduplicator
 from .api import MaxApi, MaxApiError, response_message_id
 from .callbacks import CallbackEntry, CallbackRegistry
 from .formatting import MAX_TEXT_LENGTH, iter_media_refs, render_chunks
-from .httpclient import new_http_client
+from .httpclient import is_tls_error, max_ssl_context, new_http_client
 from .media import (
     Attachment,
     UploadTooLarge,
@@ -124,20 +123,6 @@ def _update_ts_ms(update: dict[str, Any]) -> Optional[float]:
         return None
 
 
-def _looks_like_tls_error(exc: BaseException) -> bool:
-    seen: set[int] = set()
-    current: Optional[BaseException] = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, ssl.SSLError):
-            return True
-        text = str(current)
-        if "CERTIFICATE_VERIFY_FAILED" in text or "certificate verify failed" in text:
-            return True
-        current = current.__cause__ or current.__context__  # type: ignore[assignment]
-    return False
-
-
 def _reply_link(mid: str | None) -> dict[str, str] | None:
     return {"type": "reply", "mid": str(mid)} if mid else None
 
@@ -201,11 +186,8 @@ class MaxAdapter(BasePlatformAdapter):
             return False
 
         try:
-            verify = ssl.create_default_context()
-            if settings.ca_cert_path and settings.ca_cert_path.exists():
-                verify.load_verify_locations(cafile=str(settings.ca_cert_path))
             self._http = new_http_client(
-                verify=verify,
+                verify=max_ssl_context(settings.ca_cert_path),
                 timeout=httpx.Timeout(
                     connect=15.0,
                     read=settings.http_timeout + settings.poll_timeout,
@@ -220,7 +202,7 @@ class MaxAdapter(BasePlatformAdapter):
         except MaxApiError as exc:
             await self._close_http()
             self._release_platform_lock()
-            if _looks_like_tls_error(exc):
+            if is_tls_error(exc):
                 self._set_fatal_error(
                     "max_tls_failed",
                     "TLS verification failed for platform-api2.max.ru. Install the Russian "
@@ -258,6 +240,7 @@ class MaxAdapter(BasePlatformAdapter):
                 "[max] bot identity changed (%s -> %s); resetting marker", self._state.bot_id, self._bot_id
             )
             self._state.marker = None
+            self._state.last_poll_at = None
             self._state.recent.clear()
         self._state.bot_id = self._bot_id
         await self._save_state()
@@ -373,6 +356,8 @@ class MaxAdapter(BasePlatformAdapter):
             ),
             timeout=self._settings.poll_timeout + 30.0,
         )
+        if isinstance(data.get("updates"), list) or data.get("marker") is not None:
+            self._state.last_poll_at = time.time()
         updates = data.get("updates") or []
         cutoff_ms: Optional[float] = None
         if cold_start and self._settings.bootstrap_max_age > 0:

@@ -12,13 +12,22 @@ from max_platform.state import RECENT_LIMIT, MaxState, MaxStateStore
 def test_roundtrip(tmp_path):
     path = tmp_path / "state.json"
     store = MaxStateStore(path)
-    state = MaxState(marker=42, bot_id="999000111", recent={"mid.1": time.time()})
+    state = MaxState(marker=42, bot_id="999000111", recent={"mid.1": time.time()}, last_poll_at=time.time())
     store.save_sync(state)
 
     loaded = MaxStateStore(path).load()
     assert loaded.marker == 42
     assert loaded.bot_id == "999000111"
     assert "mid.1" in loaded.recent
+    assert loaded.last_poll_at == state.last_poll_at
+
+
+def test_legacy_saved_at_is_not_a_successful_poll(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"saved_at": time.time(), "marker": 42}), encoding="utf-8")
+    state = MaxStateStore(path).load()
+    assert state.marker == 42
+    assert state.last_poll_at is None
 
 
 def test_corrupt_file_degrades_to_empty(tmp_path):

@@ -15,9 +15,13 @@ from max_platform.registration import check_requirements, register, validate_con
 class FakeCtx:
     def __init__(self):
         self.kwargs = None
+        self.cli_command = None
 
     def register_platform(self, **kwargs):
         self.kwargs = kwargs
+
+    def register_cli_command(self, name, *_args, **_kwargs):
+        self.cli_command = name
 
 
 def test_register_produces_platform_entry():
@@ -32,6 +36,7 @@ def test_register_produces_platform_entry():
     assert kwargs["max_message_length"] == 4000
     assert kwargs["cron_deliver_env_var"] == "MAX_HOME_CHANNEL"
     assert kwargs["pii_safe"] is True
+    assert ctx.cli_command == "max-doctor"
     # The group chat allowlist must NOT be granted by the core: it authorizes any
     # member of an allowed chat before the user allowlist (authz_mixin.py).
     assert "group_allowed_chats_env" not in kwargs

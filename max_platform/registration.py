@@ -16,6 +16,7 @@ from gateway.platforms._shared import (
 )
 
 from .adapter import MaxAdapter
+from .diagnostics import run_doctor
 from .formatting import MAX_TEXT_LENGTH
 from .setup_wizard import interactive_setup
 from .standalone import standalone_send
@@ -139,8 +140,15 @@ def register(ctx: Any) -> None:
         ("allowlist_suppresses_pairing", True),
         ("apply_yaml_config_fn", _apply_yaml_config),
         ("display_tier", "low"),
+        ("display_overrides", {"streaming": None}),
     ):
         if key in known:
             kwargs[key] = value
 
     ctx.register_platform(**kwargs)
+    ctx.register_cli_command(
+        "max-doctor",
+        "Проверить подключение MAX и настройки Hermes",
+        setup_fn=lambda _: None,
+        handler_fn=run_doctor,
+    )
