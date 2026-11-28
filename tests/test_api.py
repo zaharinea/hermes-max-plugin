@@ -6,6 +6,7 @@ import json
 
 import httpx
 import pytest
+
 from max_platform.api import MaxApi, MaxApiError
 
 

@@ -9,6 +9,7 @@ import types
 from dataclasses import replace
 
 import pytest
+
 from max_platform.api import MaxApiError
 
 ALLOWED = 111111111
@@ -158,6 +159,55 @@ async def test_partial_send_marks_overflow(adapter):
     assert result.success is False
     assert result.raw_response["partial_overflow"] is True
     assert result.raw_response["delivered_chunks"] == 1
+    remaining = list(result.raw_response["undelivered_chunks"])
+    adapter._api.send_message = original
+
+    resumed = await adapter._resume_partial_send(str(CHAT), result, reply_to=None, metadata=None)
+
+    assert resumed.success
+    assert [message["text"] for message in adapter._api.sent[1:]] == remaining
+    assert resumed.continuation_message_ids[0] == "mid-1"
+
+
+@pytest.mark.asyncio
+async def test_partial_send_without_message_id_cannot_be_replayed(adapter, monkeypatch):
+    replies = iter([{}, MaxApiError(429, None, "rate limit", retryable=True)])
+
+    async def send_message(**kwargs):
+        reply = next(replies)
+        if isinstance(reply, MaxApiError):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(adapter._api, "send_message", send_message)
+
+    result = await adapter.send(str(CHAT), "слово " * 2000)
+
+    assert not result.success
+    assert result.raw_response["partial_overflow"] is True
+    assert result.raw_response["delivered_chunks"] == 1
+    assert await adapter._resume_partial_send(str(CHAT), result, reply_to=None, metadata=None) is None
+
+
+@pytest.mark.parametrize("uploaded", [True, False])
+@pytest.mark.asyncio
+async def test_media_only_replies_do_not_expose_local_paths(adapter, monkeypatch, uploaded):
+    attachment = {"type": "file", "payload": {"token": "uploaded-file"}}
+
+    async def upload_path(path):
+        assert path == "/tmp/export.txt"
+        return attachment if uploaded else None
+
+    monkeypatch.setattr(adapter, "_upload_path", upload_path)
+
+    result = await adapter.send(str(CHAT), "MEDIA:/tmp/export.txt")
+
+    assert result.success is uploaded
+    if uploaded:
+        assert adapter._api.sent[0]["text"] == ""
+        assert adapter._api.sent[0]["attachments"] == [attachment]
+    else:
+        assert adapter._api.sent == []
 
 
 @pytest.mark.asyncio
@@ -530,12 +580,3 @@ def test_menu_commands_are_capped_and_valid(adapter):
     assert len({row["name"] for row in rows}) == len(rows)
     names = {row["name"] for row in rows}
     assert {"status", "new", "stop", "cron", "commands", "sessions", "steer"} <= names
-
-
-def test_kind_detection():
-    from max_platform.adapter import MaxAdapter
-
-    assert MaxAdapter._kind_for_suffix(".jpg") == "image"
-    assert MaxAdapter._kind_for_suffix(".mp4") == "video"
-    assert MaxAdapter._kind_for_suffix(".ogg") == "audio"
-    assert MaxAdapter._kind_for_suffix(".pdf") == "file"

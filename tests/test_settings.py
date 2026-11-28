@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from max_platform.settings import DEFAULT_API_BASE, MaxSettings
-
 from tests.conftest import FakeConfig
 
 

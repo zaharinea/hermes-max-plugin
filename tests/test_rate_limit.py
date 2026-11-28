@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+
 from max_platform.rate_limit import RateLimiter
 
 

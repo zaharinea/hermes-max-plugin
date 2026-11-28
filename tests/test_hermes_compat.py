@@ -32,8 +32,11 @@ def installed_max(tmp_path):
     bundled = home / "bundled"
     bundled.mkdir()
     source = Path(__file__).resolve().parents[1]
-    for file in (*source.glob("*.py"), source / "plugin.yaml"):
-        shutil.copy2(file, plugin / file.name)
+    for name in ("__init__.py", "plugin.yaml"):
+        shutil.copy2(source / name, plugin / name)
+    shutil.copytree(
+        source / "max_platform", plugin / "max_platform", ignore=shutil.ignore_patterns("__pycache__")
+    )
 
     # Hermes can write environment values while bridging YAML to gateway config.
     with patch.dict(os.environ):

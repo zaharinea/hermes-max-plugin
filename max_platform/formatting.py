@@ -20,6 +20,7 @@ _FENCE_RE = re.compile(r"^\s*```")
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.S)
 _ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", re.S)
 _CODE_RE = re.compile(r"`([^`\n]+)`")
+_CODE_MARKUP_ESCAPES = str.maketrans({"*": "&#42;", "[": "&#91;"})
 _LINK_RE = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
 _BULLET_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
@@ -29,8 +30,10 @@ _MEDIA_REF_RE = re.compile(r"^MEDIA:\S+", re.M)
 
 def _render_inline(line: str) -> str:
     text = html.escape(line, quote=False)
-    text = _CODE_RE.sub(lambda m: f"<code>{m.group(1)}</code>", text)
-    text = _LINK_RE.sub(lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', text)
+    text = _CODE_RE.sub(lambda m: f"<code>{m.group(1).translate(_CODE_MARKUP_ESCAPES)}</code>", text)
+    text = _LINK_RE.sub(
+        lambda m: f'<a href="{html.escape(html.unescape(m.group(2)), quote=True)}">{m.group(1)}</a>', text
+    )
     text = _BOLD_RE.sub(lambda m: f"<b>{m.group(1)}</b>", text)
     text = _ITALIC_RE.sub(lambda m: f"<i>{m.group(1)}</i>", text)
     return text
@@ -48,7 +51,7 @@ def render_html(content: str) -> str:
                 if lang:
                     out.append(f'<pre><code class="language-{html.escape(lang)}">')
                 else:
-                    out.append("<pre>")
+                    out.append("<pre><code>")
             else:
                 out.append("</code></pre>")
                 in_fence = False
@@ -128,8 +131,6 @@ def split_source(content: str, limit: int) -> list[str]:
     balanced: list[str] = []
     carry_open = False
     for chunk in raw:
-        fences = len(_FENCE_RE.findall(chunk)) if hasattr(_FENCE_RE, "findall") else 0
-        del fences  # counting via lines below keeps it simple
         lines = chunk.splitlines()
         opens = sum(1 for line in lines if _FENCE_RE.match(line))
         if carry_open:
@@ -141,14 +142,12 @@ def split_source(content: str, limit: int) -> list[str]:
         else:
             carry_open = False
         balanced.append(chunk)
-    if carry_open and balanced:
-        balanced[-1] = balanced[-1] + "\n```"
     return balanced
 
 
 def render_chunks(content: str, fmt: str, limit: int = MAX_TEXT_LENGTH) -> list[str]:
     """Return chunks that respect ``limit`` in the rendered representation."""
-    text = _MEDIA_REF_RE.sub("", content or "").strip() or (content or "").strip()
+    text = _MEDIA_REF_RE.sub("", content or "").strip()
     if not text:
         return []
     fmt = (fmt or "html").lower()

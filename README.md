@@ -139,6 +139,10 @@ Bot API MAX не отдаёт номер телефона. Владелец пи
 
 ## Разработка
 
+Исходный код находится в `max_platform/`. Корневой `__init__.py` служит точкой входа для Hermes.
+Модуль `registration.py` регистрирует платформу, `adapter.py` обрабатывает события и отправляет ответы,
+а `api.py` отвечает за запросы к MAX Bot API. Тесты находятся в `tests/`.
+
 Коммиты — [Conventional Commits](https://www.conventionalcommits.org/) без ключа
 задачи: `feat(max): …`, `fix(max): …`, `ci(release): …`. Релизный workflow
 сам выбирает версию по типам коммитов (feat → minor, fix/perf/build/docs →

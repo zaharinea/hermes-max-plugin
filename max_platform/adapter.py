@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import hashlib
 import inspect
 import logging
@@ -26,15 +25,6 @@ from typing import Any, Optional
 
 import httpx
 from gateway.config import Platform, PlatformConfig
-from gateway.platform_registry import PlatformEntry
-from gateway.platforms._shared import (
-    apply_yaml_bridge,
-    config_connected_extra,
-    env_is_connected,
-    extra_or_secret,
-    get_scoped_secret,
-    seed_extra_from_env,
-)
 from gateway.platforms.base import (
     BasePlatformAdapter,
     ExecApprovalPrompt,
@@ -44,17 +34,20 @@ from gateway.platforms.base import (
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import MessageDeduplicator
 
-from .api import MaxApi, MaxApiError
+from .api import MaxApi, MaxApiError, response_message_id
 from .callbacks import CallbackEntry, CallbackRegistry
-from .formatting import iter_media_refs, render_chunks
+from .formatting import MAX_TEXT_LENGTH, iter_media_refs, render_chunks
 from .httpclient import new_http_client
 from .media import (
     Attachment,
+    UploadTooLarge,
     collect_attachments,
     collect_media_any,
     collect_voice_fallback,
     download_attachment,
+    download_bytes,
     upload_attachment,
+    upload_file,
 )
 from .rate_limit import RateLimiter
 from .settings import MaxSettings
@@ -78,27 +71,18 @@ _APPROVAL_REFUSAL_TAKES_CHOICE = (
 
 logger = logging.getLogger(__name__)
 
-MAX_MESSAGE_LENGTH = 4000
 _PLACEHOLDERS = {
     "image": "[фото]",
     "video": "[видео]",
     "audio": "[аудио]",
     "file": "[файл]",
 }
-_PLATFORM_HINT = (
-    "You are communicating through MAX (max.ru). Replies are limited to 4000 characters and "
-    "are split automatically. Markdown is rendered as MAX HTML. You can send files natively by "
-    "writing MEDIA:/absolute/path on its own line; images, video, audio and documents are "
-    "uploaded as attachments. In group chats the bot answers only when mentioned unless "
-    "MAX_REQUIRE_MENTION is disabled. Approval and clarify prompts use inline buttons."
-)
 # Curated menu: MAX allows 32 entries, but a short list is easier to use. The
 # full set stays reachable by typing any command (and via /commands).
 _MAX_PROVIDERS_PER_PAGE = 10
 _MAX_MODELS_PER_PAGE = 20
 _MAX_KNOWN_CHATS = 500
 _MAX_ATTACHMENTS = 10
-_MAX_OUTBOUND_BYTES = 50 * 1024 * 1024
 _COMMAND_MENU = (
     {"name": "status", "description": "Состояние сессии, модели и контекста"},
     {"name": "new", "description": "Начать новую сессию"},
@@ -152,7 +136,7 @@ def _looks_like_tls_error(exc: BaseException) -> bool:
 class MaxAdapter(BasePlatformAdapter):
     """MAX platform adapter."""
 
-    MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
+    MAX_MESSAGE_LENGTH = MAX_TEXT_LENGTH
     splits_long_messages = True
     supports_code_blocks = True
     serial_receive_loop = True
@@ -885,45 +869,54 @@ class MaxAdapter(BasePlatformAdapter):
                 upload_failures += 1
         if upload_failures:
             logger.warning("[max] %d of %d media uploads failed", upload_failures, len(media_paths))
-        if upload_failures and not uploaded and not (content or "").strip():
+        if upload_failures and not uploaded and not chunks:
             return SendResult(
                 success=False, error="MAX media upload failed", retryable=True, error_kind="transient"
             )
         if not chunks and not uploaded:
             return SendResult(success=True, message_id=None)
-        if not chunks:
-            chunks = [""]
-        delivered: list[str] = []
-        tail_uncertain = False
+        return await self._send_chunks(
+            chat_id, chunks or [""], fmt=self._settings.api_format, attachments=uploaded
+        )
+
+    async def _send_chunks(
+        self,
+        chat_id: str,
+        chunks: list[str],
+        *,
+        fmt: str | None,
+        attachments: list[dict[str, Any]] | None = None,
+        previous_ids: tuple[str, ...] = (),
+    ) -> SendResult:
+        api = self._api
+        if api is None:
+            return SendResult(success=False, error="MAX adapter is not connected", retryable=True)
+        chat_id = str(chat_id)
+        delivered = list(previous_ids)
+        sent_without_id = 0
         for index, chunk in enumerate(chunks):
-            await self._limiter.acquire(str(chat_id))
+            await self._limiter.acquire(chat_id)
             try:
-                result = await self._api.send_message(
-                    chat_id=str(chat_id),
+                result = await api.send_message(
+                    chat_id=chat_id,
                     text=chunk,
-                    fmt=self._settings.format if self._settings.format in {"html", "markdown"} else None,
-                    attachments=uploaded if index == 0 else None,
+                    fmt=fmt,
+                    attachments=attachments if index == 0 else None,
                     notify=self._settings.notify,
                 )
             except MaxApiError as exc:
-                failure = self._classify_send_error(exc)
-                if delivered:
-                    undelivered = chunks[index:]
-                    return self._with_partial_send(
-                        failure, undelivered, delivered, tail_certain=not tail_uncertain and not exc.timed_out
-                    )
-                return failure
-            mid = (
-                (((result.get("message") or {}).get("body") or {}).get("mid"))
-                if isinstance(result.get("message"), dict)
-                else None
-            )
-            if mid:
-                delivered.append(str(mid))
+                return self._with_partial_send(
+                    self._classify_send_error(exc),
+                    chunks[index:],
+                    delivered,
+                    sent_without_id=sent_without_id,
+                    tail_certain=not exc.timed_out,
+                )
+            if mid := response_message_id(result):
+                delivered.append(mid)
             else:
-                # A 2xx without an id still reaches the user; the tail is no longer
-                # certain-undelivered, so never offer it for blind resumption.
-                tail_uncertain = True
+                # A successful HTTP response may have delivered a message even without an id.
+                sent_without_id += 1
         return SendResult(
             success=True,
             message_id=delivered[-1] if delivered else None,
@@ -936,21 +929,23 @@ class MaxAdapter(BasePlatformAdapter):
         undelivered: list[str],
         delivered: list[str],
         *,
-        tail_certain: bool = True,
+        sent_without_id: int,
+        tail_certain: bool,
     ) -> SendResult:
-        if not delivered:
+        delivered_count = len(delivered) + sent_without_id
+        if not delivered_count:
             return result
         raw = dict(result.raw_response) if isinstance(result.raw_response, dict) else {}
         raw.update(
             {
                 "partial_overflow": True,
-                "delivered_chunks": len(delivered),
-                "total_chunks": len(delivered) + len(undelivered),
-                "last_message_id": delivered[-1],
+                "delivered_chunks": delivered_count,
+                "total_chunks": delivered_count + len(undelivered),
+                "last_message_id": delivered[-1] if delivered else None,
                 "continuation_message_ids": tuple(delivered[1:]),
             }
         )
-        if tail_certain and undelivered:
+        if tail_certain and not sent_without_id and undelivered:
             raw["undelivered_chunks"] = tuple(undelivered)
             raw["delivered_message_ids"] = tuple(delivered)
         result.raw_response = raw
@@ -968,32 +963,11 @@ class MaxAdapter(BasePlatformAdapter):
         undelivered = list(raw.get("undelivered_chunks") or ())
         if not undelivered or self._api is None:
             return None
-        delivered = list(raw.get("delivered_message_ids") or ())
-        for index, chunk in enumerate(undelivered):
-            await self._limiter.acquire(str(chat_id))
-            try:
-                sent = await self._api.send_message(
-                    chat_id=str(chat_id),
-                    text=chunk,
-                    fmt=self._settings.format if self._settings.format in {"html", "markdown"} else None,
-                    notify=self._settings.notify,
-                )
-            except MaxApiError as exc:
-                failure = self._classify_send_error(exc)
-                return self._with_partial_send(
-                    failure, undelivered[index:], delivered, tail_certain=failure.retryable
-                )
-            mid = (
-                (((sent.get("message") or {}).get("body") or {}).get("mid"))
-                if isinstance(sent.get("message"), dict)
-                else None
-            )
-            if mid:
-                delivered.append(str(mid))
-        return SendResult(
-            success=True,
-            message_id=delivered[-1] if delivered else None,
-            continuation_message_ids=tuple(delivered[:-1]),
+        return await self._send_chunks(
+            chat_id,
+            undelivered,
+            fmt=self._settings.api_format,
+            previous_ids=tuple(raw.get("delivered_message_ids") or ()),
         )
 
     def _classify_send_error(self, exc: MaxApiError) -> SendResult:
@@ -1047,7 +1021,7 @@ class MaxAdapter(BasePlatformAdapter):
             await self._api.edit_message(
                 message_id=str(message_id),
                 text=text,
-                fmt=self._settings.format if self._settings.format in {"html", "markdown"} else None,
+                fmt=self._settings.api_format,
             )
         except MaxApiError as exc:
             return self._classify_send_error(exc)
@@ -1055,29 +1029,8 @@ class MaxAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=str(message_id))
         # Editing only the first chunk would silently drop the tail of a long
         # streamed answer, so the remainder goes out as follow-up messages.
-        delivered = [str(message_id)]
-        for index, chunk in enumerate(chunks[1:], start=1):
-            await self._limiter.acquire(str(chat_id))
-            try:
-                result = await self._api.send_message(
-                    chat_id=str(chat_id),
-                    text=chunk,
-                    fmt=self._settings.format if self._settings.format in {"html", "markdown"} else None,
-                    notify=self._settings.notify,
-                )
-            except MaxApiError as exc:
-                failure = self._classify_send_error(exc)
-                return self._with_partial_send(
-                    failure, chunks[index:], delivered, tail_certain=not exc.timed_out
-                )
-            message = result.get("message") if isinstance(result.get("message"), dict) else {}
-            body = message.get("body") if isinstance(message.get("body"), dict) else {}
-            if body.get("mid"):
-                delivered.append(str(body["mid"]))
-        return SendResult(
-            success=True,
-            message_id=delivered[-1],
-            continuation_message_ids=tuple(delivered[:-1]),
+        return await self._send_chunks(
+            chat_id, chunks[1:], fmt=self._settings.api_format, previous_ids=(str(message_id),)
         )
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
@@ -1092,42 +1045,13 @@ class MaxAdapter(BasePlatformAdapter):
 
     # -- media -------------------------------------------------------------
 
-    async def _upload_path(self, path: str, kind: Optional[str] = None) -> Optional[dict[str, Any]]:
-        file_path = Path(path).expanduser()
-        if not file_path.is_file() or self._api is None:
+    async def _upload_path(self, path: str) -> Optional[dict[str, Any]]:
+        if self._api is None:
             return None
         try:
-            if file_path.stat().st_size > _MAX_OUTBOUND_BYTES:
-                logger.warning(
-                    "[max] refusing to upload %s: larger than %d MB",
-                    file_path.name,
-                    _MAX_OUTBOUND_BYTES // (1024 * 1024),
-                )
-                return None
-        except OSError:
+            return await upload_file(self._api, Path(path).expanduser())
+        except (OSError, UploadTooLarge):
             return None
-        data = await asyncio.to_thread(file_path.read_bytes)
-        guessed_kind = kind or self._kind_for_suffix(file_path.suffix.lower())
-        mime = self._mime_for(file_path)
-        return await upload_attachment(
-            self._api, data=data, kind=guessed_kind, filename=file_path.name, mime=mime
-        )
-
-    @staticmethod
-    def _kind_for_suffix(suffix: str) -> str:
-        if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic"}:
-            return "image"
-        if suffix in {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"}:
-            return "video"
-        if suffix in {".ogg", ".oga", ".mp3", ".m4a", ".wav", ".opus", ".flac"}:
-            return "audio"
-        return "file"
-
-    @staticmethod
-    def _mime_for(path: Path) -> str:
-        import mimetypes
-
-        return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
     async def send_image(
         self,
@@ -1203,22 +1127,16 @@ class MaxAdapter(BasePlatformAdapter):
         *,
         file_name: Optional[str] = None,
     ) -> SendResult:
-        file_path = Path(path).expanduser()
-        if not file_path.is_file():
-            return SendResult(success=False, error="MAX media file not found", retryable=False)
+        if self._api is None:
+            return SendResult(success=False, error="MAX adapter is not connected", retryable=True)
         try:
-            if file_path.stat().st_size > _MAX_OUTBOUND_BYTES:
-                return SendResult(success=False, error="MAX media file is too large", retryable=False)
+            attachment = await upload_file(self._api, Path(path).expanduser(), kind=kind, filename=file_name)
+        except FileNotFoundError:
+            return SendResult(success=False, error="MAX media file not found", retryable=False)
+        except UploadTooLarge:
+            return SendResult(success=False, error="MAX media file is too large", retryable=False)
         except OSError:
             return SendResult(success=False, error="MAX media file is not readable", retryable=False)
-        data = await asyncio.to_thread(file_path.read_bytes)
-        attachment = await upload_attachment(
-            self._api,
-            data=data,
-            kind=kind,
-            filename=file_name or file_path.name,
-            mime=self._mime_for(file_path),
-        )
         if attachment is None:
             return SendResult(success=False, error="MAX media upload failed", retryable=True)
         return await self._send_payload(chat_id, caption or "", attachments=[attachment])
@@ -1226,20 +1144,7 @@ class MaxAdapter(BasePlatformAdapter):
     async def _download_url(self, url: str) -> Optional[bytes]:
         if self._http is None:
             return None
-        try:
-            async with self._http.stream("GET", url, timeout=60.0) as response:
-                if response.status_code >= 400:
-                    return None
-                total = 0
-                chunks: list[bytes] = []
-                async for chunk in response.aiter_bytes():
-                    total += len(chunk)
-                    if total > self._settings.download_max_bytes:
-                        return None
-                    chunks.append(chunk)
-                return b"".join(chunks)
-        except httpx.HTTPError:
-            return None
+        return await download_bytes(self._http, url, max_bytes=self._settings.download_max_bytes)
 
     # -- prompts (buttons) -------------------------------------------------
 
@@ -1251,40 +1156,11 @@ class MaxAdapter(BasePlatformAdapter):
         attachments: Optional[list[dict[str, Any]]] = None,
         raw_text: bool = False,
     ) -> SendResult:
-        if self._api is None:
-            return SendResult(success=False, error="MAX adapter is not connected", retryable=True)
         if raw_text:
-            chunks = [content] if content else [""]
-            fmt = None
-        else:
-            chunks = render_chunks(content, self._settings.format, self.MAX_MESSAGE_LENGTH)
-            fmt = self._settings.format if self._settings.format in {"html", "markdown"} else None
-            if not chunks:
-                chunks = [""]
-        delivered: list[str] = []
-        for index, chunk in enumerate(chunks):
-            await self._limiter.acquire(str(chat_id))
-            try:
-                result = await self._api.send_message(
-                    chat_id=str(chat_id),
-                    text=chunk,
-                    fmt=fmt,
-                    attachments=attachments if index == 0 else None,
-                    notify=self._settings.notify,
-                )
-            except MaxApiError as exc:
-                failure = self._classify_send_error(exc)
-                if delivered:
-                    return self._with_partial_send(failure, chunks[index:], delivered, tail_certain=True)
-                return failure
-            message = result.get("message") if isinstance(result.get("message"), dict) else {}
-            body = message.get("body") if isinstance(message.get("body"), dict) else {}
-            if body.get("mid"):
-                delivered.append(str(body["mid"]))
-        return SendResult(
-            success=True,
-            message_id=delivered[-1] if delivered else None,
-            continuation_message_ids=tuple(delivered[:-1]),
+            return await self._send_chunks(chat_id, [content], fmt=None, attachments=attachments)
+        chunks = render_chunks(content, self._settings.format, self.MAX_MESSAGE_LENGTH)
+        return await self._send_chunks(
+            chat_id, chunks or [""], fmt=self._settings.api_format, attachments=attachments
         )
 
     @staticmethod
@@ -1769,134 +1645,3 @@ class MaxAdapter(BasePlatformAdapter):
         if self._bot_id and str(sender.get("user_id") or "") == self._bot_id:
             return True
         return False
-
-
-# -- plugin registration --------------------------------------------------
-
-_ENV_SEED: tuple[tuple[str, str, Any], ...] = (
-    ("MAX_BOT_TOKEN", "token", None),
-    ("MAX_ALLOWED_USERS", "allowed_users", None),
-    ("MAX_ALLOW_ALL_USERS", "allow_all", None),
-    ("MAX_GROUP_ALLOWED_CHATS", "group_allowed_chats", None),
-    ("MAX_REQUIRE_MENTION", "require_mention", None),
-    ("MAX_BOT_ALIASES", "bot_aliases", None),
-    ("MAX_CA_CERT_PATH", "ca_cert_path", None),
-    ("MAX_API_BASE", "api_base", None),
-    ("MAX_FORMAT", "format", None),
-    ("MAX_NOTIFY", "notify", None),
-    ("MAX_POLL_TIMEOUT", "poll_timeout", int),
-    ("MAX_POLL_LIMIT", "poll_limit", int),
-    ("MAX_POLL_PAUSE_SECONDS", "poll_pause", float),
-    ("MAX_DEDUP_TTL_SECONDS", "dedup_ttl", float),
-    ("MAX_BOOTSTRAP_MAX_AGE_SECONDS", "bootstrap_max_age", int),
-    ("MAX_DOWNLOAD_MAX_MB", "download_max_mb", int),
-    ("MAX_SEND_RATE_PER_CHAT", "send_rate_per_chat", float),
-    ("MAX_GLOBAL_RPS", "global_rps", float),
-    ("MAX_HTTP_TIMEOUT", "http_timeout", float),
-    ("MAX_BACKOFF_BASE_SECONDS", "backoff_base", float),
-    ("MAX_BACKOFF_MAX_SECONDS", "backoff_max", float),
-    ("MAX_CALLBACK_TTL_SECONDS", "callback_ttl", float),
-    ("MAX_REVEAL_USER_ID_COOLDOWN", "reveal_cooldown", int),
-    ("MAX_STATE_PATH", "state_path", None),
-)
-
-
-def check_requirements() -> bool:
-    """Passive dependency probe: only whether httpx is importable (it is a core dependency)."""
-    try:
-        import httpx  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
-def validate_config(config: Any) -> bool:
-    extra = getattr(config, "extra", None) or {}
-    token = (
-        extra_or_secret(extra, "token", "MAX_BOT_TOKEN", "")
-        or getattr(config, "token", None)
-        or getattr(config, "api_key", None)
-        or ""
-    )
-    return bool(str(token).strip())
-
-
-def _env_enablement() -> Optional[dict[str, Any]]:
-    if not str(get_scoped_secret("MAX_BOT_TOKEN", "") or "").strip():
-        return None
-    return seed_extra_from_env(_ENV_SEED, home_env="MAX_HOME_CHANNEL")
-
-
-def _apply_yaml_config(yaml_cfg: dict, platform_cfg: dict) -> Optional[dict[str, Any]]:
-    return apply_yaml_bridge(
-        platform_cfg,
-        (
-            ("token", "MAX_BOT_TOKEN", "str"),
-            ("api_base", "MAX_API_BASE", "str"),
-            ("allowed_users", "MAX_ALLOWED_USERS", "csv"),
-            ("allow_all", "MAX_ALLOW_ALL_USERS", "lower"),
-            ("group_allowed_chats", "MAX_GROUP_ALLOWED_CHATS", "csv"),
-            ("ca_cert_path", "MAX_CA_CERT_PATH", "str"),
-            ("format", "MAX_FORMAT", "lower"),
-            ("require_mention", "MAX_REQUIRE_MENTION", "lower"),
-            ("bot_aliases", "MAX_BOT_ALIASES", "csv"),
-        ),
-    )
-
-
-_env_configured = env_is_connected("MAX_BOT_TOKEN")
-
-
-def _is_connected(config: Any) -> bool:
-    return _env_configured(config) or validate_config(config)
-
-
-def register(ctx: Any) -> None:
-    """Plugin entry point — called by the Hermes plugin system."""
-    kwargs: dict[str, Any] = dict(
-        name="max",
-        label="MAX",
-        adapter_factory=MaxAdapter,
-        check_fn=check_requirements,
-        validate_config=validate_config,
-        is_connected=_is_connected,
-        config_connected_fn=config_connected_extra("token"),
-        required_env=["MAX_BOT_TOKEN"],
-        install_hint="Set MAX_BOT_TOKEN and install the Russian Trusted Root CA (see README).",
-        env_enablement_fn=_env_enablement,
-        cron_deliver_env_var="MAX_HOME_CHANNEL",
-        allowed_users_env="MAX_ALLOWED_USERS",
-        allow_all_env="MAX_ALLOW_ALL_USERS",
-        max_message_length=MAX_MESSAGE_LENGTH,
-        platform_hint=_PLATFORM_HINT,
-        emoji="🟠",
-        pii_safe=True,
-        allow_update_command=True,
-        dashboard_description="Connect to MAX (max.ru) through long polling.",
-        docs_url="https://github.com/zaharinea/hermes-max-plugin",
-        dashboard_env_vars=("MAX_BOT_TOKEN", "MAX_ALLOWED_USERS", "MAX_CA_CERT_PATH"),
-    )
-
-    try:
-        from .setup import interactive_setup
-
-        kwargs["setup_fn"] = interactive_setup
-    except Exception:  # pragma: no cover - setup is optional
-        pass
-    try:
-        from .standalone import standalone_send
-
-        kwargs["standalone_sender_fn"] = standalone_send
-    except Exception:  # pragma: no cover - standalone is optional
-        pass
-
-    known = {f.name for f in dataclasses.fields(PlatformEntry)}
-    for key, value in (
-        ("allowlist_suppresses_pairing", True),
-        ("apply_yaml_config_fn", _apply_yaml_config),
-        ("display_tier", "low"),
-    ):
-        if key in known:
-            kwargs[key] = value
-
-    ctx.register_platform(**kwargs)

@@ -4,7 +4,7 @@ from typing import Any
 
 
 def register(ctx: Any) -> None:
-    from .adapter import register as register_max
+    from .max_platform.registration import register as register_max
 
     register_max(ctx)
 

@@ -75,6 +75,13 @@ def _retry_after(response: httpx.Response) -> Optional[float]:
         return None
 
 
+def response_message_id(response: dict[str, Any]) -> str | None:
+    message = response.get("message")
+    body = message.get("body") if isinstance(message, dict) else None
+    mid = body.get("mid") if isinstance(body, dict) else None
+    return str(mid) if mid else None
+
+
 def _error_from_response(response: httpx.Response, *, sanitize: bool = True) -> MaxApiError:
     code: Optional[str] = None
     message = response.reason_phrase or "request failed"

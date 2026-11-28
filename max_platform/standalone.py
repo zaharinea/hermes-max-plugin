@@ -7,8 +7,6 @@ token or signed URL from an httpx error never reaches the model transcript.
 
 from __future__ import annotations
 
-import asyncio
-import mimetypes
 import ssl
 from pathlib import Path
 from typing import Any, Optional
@@ -16,23 +14,11 @@ from typing import Any, Optional
 import httpx
 from gateway.platforms._shared import send_error
 
-from .api import MaxApi, MaxApiError
+from .api import MaxApi, MaxApiError, response_message_id
 from .formatting import render_chunks
 from .httpclient import new_http_client
-from .media import upload_attachment
+from .media import UploadTooLarge, upload_file
 from .settings import MaxSettings
-
-MAX_MESSAGE_LENGTH = 4000
-
-
-def _kind_for_suffix(suffix: str) -> str:
-    if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic"}:
-        return "image"
-    if suffix in {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"}:
-        return "video"
-    if suffix in {".ogg", ".oga", ".mp3", ".m4a", ".wav", ".opus", ".flac"}:
-        return "audio"
-    return "file"
 
 
 async def standalone_send(
@@ -64,41 +50,34 @@ async def standalone_send(
         for item in media_files or []:
             path_str, is_voice = item if isinstance(item, (tuple, list)) and len(item) == 2 else (item, False)
             path = Path(str(path_str)).expanduser()
-            if not path.is_file():
+            kind = "audio" if is_voice else ("file" if force_document else None)
+            try:
+                attachment = await upload_file(api, path, kind=kind)
+            except FileNotFoundError:
                 continue
-            data = await asyncio.to_thread(path.read_bytes)
-            kind = (
-                "audio" if is_voice else ("file" if force_document else _kind_for_suffix(path.suffix.lower()))
-            )
-            attachment = await upload_attachment(
-                api,
-                data=data,
-                kind=kind,
-                filename=path.name,
-                mime=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
-            )
+            except UploadTooLarge:
+                return send_error("MAX media file is too large")
+            except OSError:
+                return send_error("MAX media file is not readable")
             if attachment is not None:
                 uploaded.append(attachment)
 
-        chunks = render_chunks(message or "", settings.format, MAX_MESSAGE_LENGTH) or [""]
-        delivered: list[str] = []
+        chunks = render_chunks(message or "", settings.format) or [""]
+        message_id = None
         for index, chunk in enumerate(chunks):
             result = await api.send_message(
                 chat_id=str(chat_id),
                 text=chunk,
-                fmt=settings.format if settings.format in {"html", "markdown"} else None,
+                fmt=settings.api_format,
                 attachments=uploaded if index == 0 else None,
                 notify=settings.notify,
             )
-            message_obj = result.get("message") if isinstance(result.get("message"), dict) else {}
-            body = message_obj.get("body") if isinstance(message_obj.get("body"), dict) else {}
-            if body.get("mid"):
-                delivered.append(str(body["mid"]))
+            message_id = response_message_id(result) or message_id
         return {
             "success": True,
             "platform": "max",
             "chat_id": str(chat_id),
-            "message_id": delivered[-1] if delivered else None,
+            "message_id": message_id,
         }
     except MaxApiError as exc:
         return send_error(str(exc))

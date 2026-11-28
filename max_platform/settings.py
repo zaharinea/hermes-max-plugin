@@ -108,6 +108,10 @@ class MaxSettings:
     def base_url(self) -> str:
         return self.api_base.rstrip("/")
 
+    @property
+    def api_format(self) -> str | None:
+        return self.format if self.format in {"html", "markdown"} else None
+
     def user_allowed(self, user_id: str) -> bool:
         if self.allow_all:
             return True

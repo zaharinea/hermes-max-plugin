@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 import sys
-from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from typing import Any
 
@@ -23,13 +22,6 @@ if "HERMES_REPO" in os.environ and not HAS_HERMES:
     raise pytest.UsageError(f"HERMES_REPO does not point to a Hermes Agent checkout: {HERMES_REPO}")
 if HAS_HERMES and str(HERMES_REPO) not in sys.path:
     sys.path.insert(0, str(HERMES_REPO))
-
-# Import the checkout as a package, as Hermes does. Its directory name can vary.
-plugin_spec = spec_from_file_location("max_platform", Path(__file__).resolve().parents[1] / "__init__.py")
-assert plugin_spec is not None and plugin_spec.loader is not None
-plugin = module_from_spec(plugin_spec)
-sys.modules[plugin_spec.name] = plugin
-plugin_spec.loader.exec_module(plugin)
 
 # Modules that import ``gateway.*`` at module level cannot even be collected
 # without a hermes-agent checkout; omit them from the standalone suite.
@@ -73,9 +65,11 @@ def max_registry():
     from gateway.platform_registry import platform_registry
     from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
 
+    from max_platform.registration import register
+
     manager = PluginManager()
     manifest = PluginManifest(name="max-platform", kind="platform", source="user")
-    plugin.register(PluginContext(manifest, manager))
+    register(PluginContext(manifest, manager))
     try:
         yield platform_registry
     finally:
