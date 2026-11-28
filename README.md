@@ -2,7 +2,7 @@
 
 Шлюз мессенджера [MAX](https://max.ru) для [Hermes Agent](https://github.com/NousResearch/hermes-agent):
 long polling, текст, медиа в обе стороны, группы, кнопки подтверждений и белый
-список по `user_id`. Совместимость проверяется в CI на Hermes Agent v0.23.0 и v0.23.5.
+список по `user_id`. Совместимость проверяется в CI на стабильных выпусках Hermes Agent серии `v0.23.*`.
 
 ## Возможности
 
@@ -16,33 +16,72 @@ long polling, текст, медиа в обе стороны, группы, к�
 
 ## Быстрая установка
 
+Понадобятся настроенный [Hermes Agent](https://github.com/NousResearch/hermes-agent), Git и токен бота из
+[кабинета MAX для бизнеса](https://business.max.ru/self). В примерах ниже используется стабильный
+[релиз `v1.0.3`](https://github.com/zaharinea/hermes-max-plugin/releases/tag/v1.0.3).
+
+### 1. Добавьте корневой сертификат
+
+Если Hermes уже подключается к MAX, переходите к установке плагина.
+
 ```sh
-# 1. CA Минцифры (без него platform-api2.max.ru не проходит проверку TLS)
-mkdir -p ~/.hermes/max/certs
+hermes_home="${HERMES_HOME:-$HOME/.hermes}"
+mkdir -p "$hermes_home/max/certs"
+max_ca="$hermes_home/max/certs/russian_trusted_root_ca_pem.crt"
 curl -fsSL https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
-  -o ~/.hermes/max/certs/russian_trusted_root_ca_pem.crt
-echo "936a43fea6e8e525bcc0f81acd9c3d21b4fc4b9b68acea7906d698005afc6504  $HOME/.hermes/max/certs/russian_trusted_root_ca_pem.crt" | shasum -c -
-
-# 2. Плагин
-hermes plugins install zaharinea/hermes-max-plugin --ref <FULL_SHA> --enable --yes-deps
-hermes plugins validate ~/.hermes/plugins/max-platform
-hermes plugins doctor ~/.hermes/plugins/max-platform --ci
-
-# 3. Переменные в ~/.hermes/.env
-#    MAX_BOT_TOKEN=...
-#    MAX_ALLOWED_USERS=111111111
-#    MAX_HOME_CHANNEL=333333333
-
-hermes gateway restart
-hermes gateway status
+  -o "$max_ca.download" &&
+  printf '%s  %s\n' 936a43fea6e8e525bcc0f81acd9c3d21b4fc4b9b68acea7906d698005afc6504 "$max_ca.download" |
+    shasum -a 256 -c - &&
+  mv "$max_ca.download" "$max_ca"
 ```
 
-Проверка API:
+### 2. Установите плагин
+
+Hermes принимает полный SHA коммита. Получите его из тега релиза и установите плагин:
 
 ```sh
-curl --cacert ~/.hermes/max/certs/russian_trusted_root_ca_pem.crt \
-  -H "Authorization: $MAX_BOT_TOKEN" https://platform-api2.max.ru/me
+max_plugin_tag=v1.0.3
+max_plugin_sha=$(git ls-remote --exit-code https://github.com/zaharinea/hermes-max-plugin.git \
+  "refs/tags/$max_plugin_tag" "refs/tags/$max_plugin_tag^{}" | awk 'END { print $1 }')
+test -n "$max_plugin_sha" &&
+  hermes plugins install zaharinea/hermes-max-plugin --ref "$max_plugin_sha" --enable --yes-deps
 ```
+
+### 3. Настройте бота и проверьте запуск
+
+Добавьте `MAX_BOT_TOKEN` в `~/.hermes/.env` или в `.env` своего профиля Hermes:
+
+```dotenv
+MAX_BOT_TOKEN=токен_из_кабинета_MAX
+MAX_ALLOWED_USERS=111111111
+# Необязательно. Укажите chat_id для уведомлений и cron.
+# MAX_HOME_CHANNEL=333333333
+```
+
+Если вы не знаете свой `user_id`, оставьте `MAX_ALLOWED_USERS` пустым на первый запуск.
+Запустите шлюз командой `hermes gateway run`. Если шлюз уже настроен как служба, выполните `hermes gateway restart`.
+Напишите боту `/whoami` в личном чате, добавьте полученный ID в `MAX_ALLOWED_USERS` и перезапустите шлюз.
+После этого отправьте боту «Привет».
+
+```sh
+hermes plugins doctor "${HERMES_HOME:-$HOME/.hermes}/plugins/max-platform" --ci
+hermes gateway status --deep
+```
+
+### Обновление
+
+Выберите тег в [списке релизов](https://github.com/zaharinea/hermes-max-plugin/releases) и выполните:
+
+```sh
+max_plugin_tag=v1.0.3
+max_plugin_sha=$(git ls-remote --exit-code https://github.com/zaharinea/hermes-max-plugin.git \
+  "refs/tags/$max_plugin_tag" "refs/tags/$max_plugin_tag^{}" | awk 'END { print $1 }')
+test -n "$max_plugin_sha" &&
+  hermes plugins install zaharinea/hermes-max-plugin --ref "$max_plugin_sha" --force --enable --yes-deps &&
+  hermes gateway restart
+```
+
+Настройки, токен и маркер опроса хранятся в профиле Hermes. После обновления повторите проверку запуска.
 
 ## Переменные
 
@@ -127,7 +166,7 @@ Bot API MAX не отдаёт номер телефона. Владелец пи
 - Лимиты MAX: 4000 символов, ~2 сообщения/с в чат, 30 rps глобально.
 - Webhook не используется: long polling выбран из-за NAT и требования CA.
 
-## Troubleshooting
+## Устранение неполадок
 
 | Симптом | Причина / решение |
 |---|---|
@@ -143,29 +182,9 @@ Bot API MAX не отдаёт номер телефона. Владелец пи
 Модуль `registration.py` регистрирует платформу, `adapter.py` обрабатывает события и отправляет ответы,
 а `api.py` отвечает за запросы к MAX Bot API. Тесты находятся в `tests/`.
 
-Коммиты — [Conventional Commits](https://www.conventionalcommits.org/) без ключа
-задачи: `feat(max): …`, `fix(max): …`, `ci(release): …`. Релизный workflow
-сам выбирает версию по типам коммитов (feat → minor, fix/perf/build/docs →
-patch, `!` → major) и создаёт тег `vX.Y.Z` с заметками GitHub.
-
-```sh
-pytest -q
-ruff check .
-python3 -m compileall -q .
-```
-
-Для полного прогона нужен checkout Hermes Agent на теге `v0.23.5` или `v0.23.0`.
-Из корня плагина укажите путь к Hermes и запустите тесты на его зависимостях:
-
-```sh
-HERMES_REPO="$HOME/Develop/github/hermes-agent"
-uv sync --project "$HERMES_REPO" --python 3.14 --locked --group dev --no-install-project
-HERMES_HOME="$(mktemp -d)" HERMES_REPO="$HERMES_REPO" \
-  "$HERMES_REPO/.venv/bin/python" -m pytest -q
-```
-
-Команда `hermes plugins doctor . --ci` проверяет загрузку и регистрацию плагина.
-Матрица сквозных проверок — [`docs/e2e-scenarios.md`](docs/e2e-scenarios.md).
+Команды тестов, порядок работы с PR и выпуск версий описаны в [CONTRIBUTING.md](CONTRIBUTING.md).
+Для ручной проверки используйте [сквозные сценарии](docs/e2e-scenarios.md).
+Ошибки можно описать в [баг-репорте](https://github.com/zaharinea/hermes-max-plugin/issues/new?template=bug_report.yml).
 
 ## Лицензия
 

@@ -18,23 +18,45 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ matrix.python-version }}
+      - name: install dependencies from the lockfile
+        run: uv sync --locked --extra dev
+      - name: check release version
+        run: uv run --no-sync python .github/scripts/release_version.py
       - name: lint (ruff format)
-        run: uvx ruff format --check .
+        run: uv run --no-sync ruff format --check .
       - name: lint (ruff check)
-        run: uvx ruff check .
+        run: uv run --no-sync ruff check .
       - name: compile
-        run: python -m compileall -q .
+        run: uv run --no-sync python -m compileall -q __init__.py max_platform tests .github/scripts
       - name: tests
-        run: uv run --with pytest --with pytest-asyncio --with httpx python -m pytest -q
+        run: uv run --no-sync python -m pytest -q
+
+  hermes-versions:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.tags.outputs.tags }}
+    steps:
+      - name: list stable Hermes Agent v0.23 releases
+        id: tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          tags=$(git ls-remote --refs --tags https://github.com/NousResearch/hermes-agent.git 'refs/tags/v0.23.*' |
+            awk '$2 ~ /^refs\/tags\/v0\.23\.[0-9]+$/ { sub(/^refs\/tags\//, "", $2); print $2 }' |
+            sort -V | jq -Rsc 'split("\n") | map(select(length > 0))')
+          jq -e 'length > 0' <<< "$tags" > /dev/null
+          printf 'tags=%s\n' "$tags" >> "$GITHUB_OUTPUT"
 
   hermes-compat:
     runs-on: ubuntu-latest
+    needs: hermes-versions
     defaults:
       run:
         working-directory: max-plugin
     strategy:
+      fail-fast: false
       matrix:
-        hermes-version: ["v0.23.0", "v0.23.5"]
+        hermes-version: ${{ fromJSON(needs.hermes-versions.outputs.tags) }}
     env:
       HERMES_REPO: ${{ github.workspace }}/hermes-agent
     steps:

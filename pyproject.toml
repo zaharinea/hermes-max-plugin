@@ -1,6 +1,6 @@
 [project]
 name = "hermes-max-platform"
-version = "1.0.2"
+version = "1.0.3"
 description = "MAX (max.ru) gateway plugin for Hermes Agent"
 authors = [{ name = "zaharinea" }]
 license = { text = "MIT" }
@@ -9,7 +9,7 @@ dependencies = []
 readme = "README.md"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6"]
+dev = ["httpx>=0.28,<0.29", "pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.6"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

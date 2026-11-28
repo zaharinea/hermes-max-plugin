@@ -1,0 +1,42 @@
+name: Сообщить об ошибке
+description: Помогите воспроизвести проблему с плагином MAX
+body:
+  - type: markdown
+    attributes:
+      value: Перед публикацией удалите токены, приватные ссылки, ID пользователей и чатов из текста и логов.
+  - type: input
+    id: plugin_version
+    attributes:
+      label: Версия плагина MAX
+      description: Посмотрите её в выводе hermes plugins doctor.
+      placeholder: 1.0.3
+    validations:
+      required: true
+  - type: input
+    id: hermes_version
+    attributes:
+      label: Версия Hermes Agent
+      description: Скопируйте версию из вывода hermes --version.
+      placeholder: v0.23.5
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Операционная система и способ запуска
+      placeholder: macOS, служба launchd
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как воспроизвести
+      description: Перечислите шаги, ожидаемый и фактический результат.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Сообщения об ошибке и логи
+      description: Добавьте строки из hermes plugins doctor или журнала шлюза без секретов и персональных данных.
+      render: text
