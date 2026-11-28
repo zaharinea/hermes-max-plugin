@@ -1,8 +1,6 @@
 """Shared fixtures for the MAX plugin tests.
 
-The plugin imports ``gateway.*`` from a hermes-agent checkout. Point
-``HERMES_REPO`` at one (default: ``~/Develop/github/hermes-agent``); when the
-checkout is absent the gateway-dependent tests are skipped.
+Set ``HERMES_REPO`` to a hermes-agent checkout to include gateway tests.
 """
 
 from __future__ import annotations
@@ -14,14 +12,13 @@ from typing import Any
 
 import pytest
 
-HERMES_REPO = Path(
-    os.environ.get("HERMES_REPO", Path.home() / "Develop" / "github" / "hermes-agent")
-).resolve()
-HAS_HERMES = (HERMES_REPO / "gateway" / "config.py").is_file()
-if "HERMES_REPO" in os.environ and not HAS_HERMES:
-    raise pytest.UsageError(f"HERMES_REPO does not point to a Hermes Agent checkout: {HERMES_REPO}")
-if HAS_HERMES and str(HERMES_REPO) not in sys.path:
-    sys.path.insert(0, str(HERMES_REPO))
+hermes_repo_arg = os.environ.get("HERMES_REPO")
+HERMES_REPO = Path(hermes_repo_arg).resolve() if hermes_repo_arg is not None else None
+if HERMES_REPO is not None:
+    if not (HERMES_REPO / "gateway" / "config.py").is_file():
+        raise pytest.UsageError(f"HERMES_REPO does not point to a Hermes Agent checkout: {HERMES_REPO}")
+    if str(HERMES_REPO) not in sys.path:
+        sys.path.insert(0, str(HERMES_REPO))
 
 # Modules that import ``gateway.*`` at module level cannot even be collected
 # without a hermes-agent checkout; omit them from the standalone suite.
@@ -32,7 +29,7 @@ _GATEWAY_TEST_FILES = (
     "test_settings.py",
     "test_state.py",
 )
-collect_ignore = [] if HAS_HERMES else [str(Path(__file__).parent / name) for name in _GATEWAY_TEST_FILES]
+collect_ignore = [] if HERMES_REPO else [str(Path(__file__).parent / name) for name in _GATEWAY_TEST_FILES]
 
 
 class FakeConfig:

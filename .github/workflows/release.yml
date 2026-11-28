@@ -15,39 +15,32 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: next version from conventional commits
-        id: next
+      - name: publish the manifest version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          last=$(git describe --tags --abbrev=0 2>/dev/null || true)
-          range=${last:+$last..HEAD}
-          log=$(git log ${range:-HEAD} --format=%s)
-          breaking=$(printf '%s\n' "$log" | grep -cE '^(\[[^]]+\][[:space:]]+)?[a-z]+(\([^)]*\))?!:' || true)
-          feat=$(printf '%s\n' "$log" | grep -cE '^(\[[^]]+\][[:space:]]+)?feat(\([^)]*\))?:' || true)
-          fix=$(printf '%s\n' "$log" | grep -cE '^(\[[^]]+\][[:space:]]+)?(fix|perf|build|docs|revert)(\([^)]*\))?:' || true)
-          if [ -z "$last" ]; then base="0.0.0"; else base="${last#v}"; fi
-          IFS=. read -r major minor patch <<< "$base"
-          if [ "$breaking" -gt 0 ]; then
-            major=$((major + 1)); minor=0; patch=0
-          elif [ "$feat" -gt 0 ]; then
-            minor=$((minor + 1)); patch=0
-          elif [ "$fix" -gt 0 ]; then
-            patch=$((patch + 1))
-          else
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            echo "no release-worthy commits since ${last:-the beginning}"
+          version=$(python3 .github/scripts/release_version.py)
+          tag="v$version"
+          if gh release view "$tag" --json isDraft --jq '.isDraft' | grep -qx false; then
+            echo "Релиз $tag уже опубликован"
             exit 0
           fi
-          echo "release=true" >> "$GITHUB_OUTPUT"
-          echo "tag=v${major}.${minor}.${patch}" >> "$GITHUB_OUTPUT"
+          notes="$RUNNER_TEMP/max-release-notes.md"
+          awk -v version="$version" '
+            $1 == "##" { if (show) exit; show = ($2 == version); next }
+            show && NF { body = 1 }
+            show { print }
+            END { if (!body) exit 1 }
+          ' CHANGELOG.md > "$notes" || { echo "В CHANGELOG.md нет заметок для $version" >&2; exit 1; }
 
-      - name: create tag and release
-        if: steps.next.outputs.release == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${{ steps.next.outputs.tag }}" \
-            --target "$GITHUB_SHA" \
-            --title "${{ steps.next.outputs.tag }}" \
-            --generate-notes
+          target=(--target "$GITHUB_SHA")
+          if existing=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}"); then
+            if [[ "$existing" != "$GITHUB_SHA" ]]; then
+              echo "Тег $tag указывает на другой коммит: $existing" >&2
+              exit 1
+            fi
+            target=(--verify-tag)
+          fi
+          gh release create "$tag" "${target[@]}" --title "$tag" --notes-file "$notes"
