@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +18,10 @@ import pytest
 from gateway.config import Platform, load_gateway_config
 from gateway.platform_registry import platform_registry
 from gateway.platforms.event import MessageType
+from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from hermes_cli.plugins import get_plugin_manager
+
+from max_platform.formatting import render_chunks
 
 CHAT_ID = "333333333"
 USER_ID = "111111111"
@@ -101,6 +105,7 @@ def test_yaml_platform_enablement(installed_max, monkeypatch, enabled):
                     "platforms": {
                         "max": {
                             "enabled": enabled,
+                            "reply_to_mode": "all",
                             "extra": {"token": TOKEN, "allowed_users": [USER_ID], "format": "plain"},
                         }
                     }
@@ -118,6 +123,7 @@ def test_yaml_platform_enablement(installed_max, monkeypatch, enabled):
     if enabled:
         adapter = platform_registry.create_adapter("max", config.platforms[platform])
         assert adapter is not None and adapter.config.extra["format"] == "plain"
+        assert adapter._reply_to_mode == "all"
 
 
 @pytest.mark.asyncio
@@ -179,12 +185,86 @@ async def test_gateway_handles_max_update_and_sends_formatted_reply(
     chat_id, payload = sent[0]
     assert chat_id == CHAT_ID
     assert payload["format"] == "html"
+    assert payload["link"] == {"type": "reply", "mid": "allowed"}
     assert "<code>value</code>" in payload["text"]
     assert "<pre><code " in payload["text"] and "</code></pre>" in payload["text"]
     assert "print('&lt;value&gt;')" in payload["text"]
     state = json.loads((installed_max.parent / "max" / "state.json").read_text(encoding="utf-8"))
     assert state["marker"] == 42
     assert [key for key, _timestamp in state["recent"]] == ["msg:allowed"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_stream_edits_one_message_and_sends_long_code_once(env_max, monkeypatch):
+    adapter = platform_registry.create_adapter("max", env_max.platforms[Platform("max")])
+    assert adapter is not None
+    sent, edited = [], []
+    first_send = asyncio.Event()
+    first_edit = asyncio.Event()
+    oversized_frame = asyncio.Event()
+    original_edit = adapter.edit_message
+
+    async def watch_edit(*args, **kwargs):
+        result = await original_edit(*args, **kwargs)
+        if result.raw_response == {"skipped": True}:
+            oversized_frame.set()
+        return result
+
+    monkeypatch.setattr(adapter, "edit_message", watch_edit)
+
+    def max_api(request):
+        assert request.url.path == "/messages"
+        body = json.loads(request.content)
+        if request.method == "POST":
+            assert request.url.params["chat_id"] == CHAT_ID
+            sent.append(body)
+            first_send.set()
+            return httpx.Response(200, json={"message": {"body": {"mid": f"mid-{len(sent)}"}}})
+        assert request.method == "PUT"
+        edited.append((request.url.params["message_id"], body))
+        first_edit.set()
+        return httpx.Response(200, json={"success": True})
+
+    first = "```python\nprint('<first>')\n"
+    second = "print('<second>')\n"
+    tail = "    print('<&>')\n" * 650 + "```"
+    content = first + second + tail
+    async with httpx.AsyncClient(transport=httpx.MockTransport(max_api)) as client:
+        adapter_module = sys.modules[type(adapter).__module__]
+        adapter._api = adapter_module.MaxApi("https://example.test", TOKEN, client)
+        consumer = GatewayStreamConsumer(
+            adapter,
+            CHAT_ID,
+            StreamConsumerConfig(edit_interval=0, buffer_threshold=1, cursor=""),
+            initial_reply_to_id="source-mid",
+        )
+        task = asyncio.create_task(consumer.run())
+        try:
+            consumer.on_delta(first)
+            await asyncio.wait_for(first_send.wait(), timeout=5)
+            consumer.on_delta(second)
+            await asyncio.wait_for(first_edit.wait(), timeout=5)
+            consumer.on_delta(tail)
+            await asyncio.wait_for(oversized_frame.wait(), timeout=5)
+            assert len(sent) == 1
+            assert len(edited) == 1
+            consumer.finish(content)
+            await asyncio.wait_for(task, timeout=15)
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    assert consumer.final_content_delivered
+    quote = {"type": "reply", "mid": "source-mid"}
+    assert sent[0]["link"] == quote
+    assert all(mid == "mid-1" and body["link"] == quote for mid, body in edited)
+    assert "print('&lt;second&gt;')" in edited[0][1]["text"]
+    assert all("link" not in payload for payload in sent[1:])
+    assert [edited[-1][1]["text"], *(payload["text"] for payload in sent[1:])] == render_chunks(
+        content, "html"
+    )
 
 
 def test_cron_delivers_to_max_home_channel_without_gateway(env_max, monkeypatch):

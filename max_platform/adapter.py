@@ -17,8 +17,11 @@ import logging
 import random
 import re
 import ssl
+import sys
 import time
 import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -83,6 +86,8 @@ _MAX_PROVIDERS_PER_PAGE = 10
 _MAX_MODELS_PER_PAGE = 20
 _MAX_KNOWN_CHATS = 500
 _MAX_ATTACHMENTS = 10
+_MAX_STREAM_PREVIEWS = 512
+_MAX_FINAL_RATE_LIMIT_WAIT = 5.0
 _COMMAND_MENU = (
     {"name": "status", "description": "Состояние сессии, модели и контекста"},
     {"name": "new", "description": "Начать новую сессию"},
@@ -133,6 +138,22 @@ def _looks_like_tls_error(exc: BaseException) -> bool:
     return False
 
 
+def _reply_link(mid: str | None) -> dict[str, str] | None:
+    return {"type": "reply", "mid": str(mid)} if mid else None
+
+
+def _linked_reply(message: dict[str, Any]) -> dict[str, Any]:
+    link = message.get("link")
+    return link if isinstance(link, dict) and link.get("type") == "reply" else {}
+
+
+@dataclass
+class _StreamPreview:
+    text: str
+    reply_to: str | None
+    final_delivery: tuple[bytes, SendResult] | None = None
+
+
 class MaxAdapter(BasePlatformAdapter):
     """MAX platform adapter."""
 
@@ -140,11 +161,13 @@ class MaxAdapter(BasePlatformAdapter):
     splits_long_messages = True
     supports_code_blocks = True
     serial_receive_loop = True
+    REQUIRES_EDIT_FINALIZE = True
     _EA_CARD_CAP = MAX_MESSAGE_LENGTH
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config=config, platform=Platform("max"))
         self._settings = MaxSettings.from_config(config)
+        self._reply_to_mode = getattr(config, "reply_to_mode", "first")
         self._store = MaxStateStore(self._settings.state_path)
         self._state = self._store.load()
         self._dedup = MessageDeduplicator(max_size=2000, ttl_seconds=self._settings.dedup_ttl)
@@ -160,6 +183,7 @@ class MaxAdapter(BasePlatformAdapter):
         self._bot_username: str = ""
         self._bot_name: str = ""
         self._known_chats: dict[str, dict[str, str]] = {}
+        self._stream_previews: dict[tuple[str, str], _StreamPreview] = {}
         self._reveal_last: dict[str, float] = {}
         self._marker_failures: int = 0
 
@@ -568,6 +592,8 @@ class MaxAdapter(BasePlatformAdapter):
             user_name=sender_name,
             message_id=mid or None,
         )
+        quoted = _linked_reply(message).get("message")
+        quoted = quoted if isinstance(quoted, dict) else {}
         event = MessageEvent(
             text=text,
             message_type=message_type,
@@ -578,6 +604,8 @@ class MaxAdapter(BasePlatformAdapter):
             media_urls=media_urls,
             media_types=media_types,
             media_filenames=media_filenames,
+            reply_to_message_id=str(quoted["mid"]) if quoted.get("mid") else None,
+            reply_to_text=quoted.get("text") if isinstance(quoted.get("text"), str) else None,
             timestamp=event_time,
         )
         await self.handle_message(event)
@@ -848,6 +876,11 @@ class MaxAdapter(BasePlatformAdapter):
 
     # -- outbound ----------------------------------------------------------
 
+    def streaming_overflow_limit(self) -> int:
+        # The same formatter must see the entire stream to keep code fences
+        # intact. It applies the real MAX limit itself on the final edit.
+        return sys.maxsize
+
     async def send(
         self,
         chat_id: str,
@@ -857,6 +890,20 @@ class MaxAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if self._api is None:
             return SendResult(success=False, error="MAX adapter is not connected", retryable=True)
+        preview = bool(metadata and metadata.get("expect_edits"))
+        if preview:
+            chunks = render_chunks(content, self._settings.format, self.MAX_MESSAGE_LENGTH)
+            if not chunks:
+                return SendResult(success=True)
+            result = await self._send_chunks(
+                chat_id, chunks[:1], fmt=self._settings.api_format, reply_to=reply_to
+            )
+            if result.message_id:
+                if len(self._stream_previews) >= _MAX_STREAM_PREVIEWS:
+                    self._stream_previews.pop(next(iter(self._stream_previews)))
+                key = (str(chat_id), str(result.message_id))
+                self._stream_previews[key] = _StreamPreview(chunks[0], reply_to)
+            return result
         media_paths = list(iter_media_refs(content))
         chunks = render_chunks(content, self._settings.format, self.MAX_MESSAGE_LENGTH)
         uploaded: list[dict[str, Any]] = []
@@ -876,7 +923,7 @@ class MaxAdapter(BasePlatformAdapter):
         if not chunks and not uploaded:
             return SendResult(success=True, message_id=None)
         return await self._send_chunks(
-            chat_id, chunks or [""], fmt=self._settings.api_format, attachments=uploaded
+            chat_id, chunks or [""], fmt=self._settings.api_format, attachments=uploaded, reply_to=reply_to
         )
 
     async def _send_chunks(
@@ -886,7 +933,9 @@ class MaxAdapter(BasePlatformAdapter):
         *,
         fmt: str | None,
         attachments: list[dict[str, Any]] | None = None,
+        reply_to: str | None = None,
         previous_ids: tuple[str, ...] = (),
+        stream_tail: bool = False,
     ) -> SendResult:
         api = self._api
         if api is None:
@@ -895,13 +944,21 @@ class MaxAdapter(BasePlatformAdapter):
         delivered = list(previous_ids)
         sent_without_id = 0
         for index, chunk in enumerate(chunks):
-            await self._limiter.acquire(chat_id)
+            link = None
+            if self._reply_to_mode == "all" or (
+                self._reply_to_mode == "first" and not previous_ids and index == 0
+            ):
+                link = _reply_link(reply_to)
             try:
-                result = await api.send_message(
+                result = await self._write_message(
+                    chat_id,
+                    api.send_message,
+                    retry_rate_limit=stream_tail,
                     chat_id=chat_id,
                     text=chunk,
                     fmt=fmt,
                     attachments=attachments if index == 0 else None,
+                    link=link,
                     notify=self._settings.notify,
                 )
             except MaxApiError as exc:
@@ -967,8 +1024,28 @@ class MaxAdapter(BasePlatformAdapter):
             chat_id,
             undelivered,
             fmt=self._settings.api_format,
+            reply_to=reply_to,
             previous_ids=tuple(raw.get("delivered_message_ids") or ()),
         )
+
+    async def _write_message(
+        self,
+        limiter_key: str,
+        write: Callable[..., Awaitable[dict[str, Any]]],
+        *,
+        retry_rate_limit: bool,
+        **payload: Any,
+    ) -> dict[str, Any]:
+        await self._limiter.acquire(limiter_key)
+        try:
+            return await write(**payload)
+        except MaxApiError as exc:
+            delay = exc.retry_after if exc.retry_after is not None else 0.5
+            if not retry_rate_limit or exc.status != 429 or delay > _MAX_FINAL_RATE_LIMIT_WAIT:
+                raise
+        await asyncio.sleep(max(0.0, delay))
+        await self._limiter.acquire(limiter_key)
+        return await write(**payload)
 
     def _classify_send_error(self, exc: MaxApiError) -> SendResult:
         kind = "transient"
@@ -1012,26 +1089,53 @@ class MaxAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if self._api is None:
             return SendResult(success=False, error="MAX adapter is not connected", retryable=True)
-        chunks = render_chunks(content, self._settings.format, self.MAX_MESSAGE_LENGTH)
-        if not chunks:
-            chunks = [""]
-        text = chunks[0]
-        try:
-            await self._limiter.acquire(str(chat_id))
-            await self._api.edit_message(
-                message_id=str(message_id),
-                text=text,
+        chat_id, message_id = str(chat_id), str(message_id)
+        key = (chat_id, message_id)
+        preview = self._stream_previews.get(key)
+        reply_to = preview.reply_to if preview else None
+        final_digest = hashlib.sha256(content.encode()).digest() if preview and finalize else None
+        if preview and preview.final_delivery and preview.final_delivery[0] == final_digest:
+            previous = preview.final_delivery[1]
+            if previous.success or not previous.retryable:
+                return previous
+            resumed = await self._resume_partial_send(chat_id, previous, reply_to=reply_to, metadata=None)
+            if resumed is not None:
+                preview.final_delivery = final_digest, resumed
+                return resumed
+            return previous
+        chunks = render_chunks(content, self._settings.format, self.MAX_MESSAGE_LENGTH) or [""]
+        if preview and not preview.final_delivery and not finalize and len(chunks) > 1:
+            return SendResult(success=True, message_id=message_id, raw_response={"skipped": True})
+        if not preview or chunks[0] != preview.text:
+            try:
+                await self._write_message(
+                    chat_id,
+                    self._api.edit_message,
+                    retry_rate_limit=finalize,
+                    message_id=message_id,
+                    text=chunks[0],
+                    fmt=self._settings.api_format,
+                    link=_reply_link(reply_to) if self._reply_to_mode != "off" else None,
+                )
+            except MaxApiError as exc:
+                return self._classify_send_error(exc)
+            if preview:
+                preview.text = chunks[0]
+                preview.final_delivery = None
+        # A stream only sends continuation messages on the final edit.
+        result = SendResult(success=True, message_id=message_id)
+        if len(chunks) > 1:
+            result = await self._send_chunks(
+                chat_id,
+                chunks[1:],
                 fmt=self._settings.api_format,
+                reply_to=reply_to,
+                previous_ids=(message_id,),
+                stream_tail=preview is not None and finalize,
             )
-        except MaxApiError as exc:
-            return self._classify_send_error(exc)
-        if len(chunks) == 1:
-            return SendResult(success=True, message_id=str(message_id))
-        # Editing only the first chunk would silently drop the tail of a long
-        # streamed answer, so the remainder goes out as follow-up messages.
-        return await self._send_chunks(
-            chat_id, chunks[1:], fmt=self._settings.api_format, previous_ids=(str(message_id),)
-        )
+        if preview and final_digest:
+            preview.final_delivery = final_digest, result
+        return result
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
         if self._api is None:
@@ -1039,6 +1143,7 @@ class MaxAdapter(BasePlatformAdapter):
         try:
             await self._limiter.acquire(str(chat_id))
             await self._api.delete_message(message_id=str(message_id))
+            self._stream_previews.pop((str(chat_id), str(message_id)), None)
             return True
         except MaxApiError:
             return False
@@ -1071,7 +1176,7 @@ class MaxAdapter(BasePlatformAdapter):
         )
         if attachment is None:
             return SendResult(success=False, error="MAX image upload failed", retryable=True)
-        return await self._send_payload(chat_id, caption or "", attachments=[attachment])
+        return await self._send_payload(chat_id, caption or "", attachments=[attachment], reply_to=reply_to)
 
     async def send_image_file(
         self,
@@ -1082,7 +1187,7 @@ class MaxAdapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> SendResult:
-        return await self._send_media(chat_id, image_path, "image", caption)
+        return await self._send_media(chat_id, image_path, "image", caption, reply_to=reply_to)
 
     async def send_document(
         self,
@@ -1094,7 +1199,9 @@ class MaxAdapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> SendResult:
-        return await self._send_media(chat_id, file_path, "file", caption, file_name=file_name)
+        return await self._send_media(
+            chat_id, file_path, "file", caption, file_name=file_name, reply_to=reply_to
+        )
 
     async def send_voice(
         self,
@@ -1105,7 +1212,7 @@ class MaxAdapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> SendResult:
-        return await self._send_media(chat_id, audio_path, "audio", caption)
+        return await self._send_media(chat_id, audio_path, "audio", caption, reply_to=reply_to)
 
     async def send_video(
         self,
@@ -1116,7 +1223,7 @@ class MaxAdapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
         **kwargs: Any,
     ) -> SendResult:
-        return await self._send_media(chat_id, video_path, "video", caption)
+        return await self._send_media(chat_id, video_path, "video", caption, reply_to=reply_to)
 
     async def _send_media(
         self,
@@ -1126,6 +1233,7 @@ class MaxAdapter(BasePlatformAdapter):
         caption: Optional[str],
         *,
         file_name: Optional[str] = None,
+        reply_to: Optional[str] = None,
     ) -> SendResult:
         if self._api is None:
             return SendResult(success=False, error="MAX adapter is not connected", retryable=True)
@@ -1139,7 +1247,7 @@ class MaxAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="MAX media file is not readable", retryable=False)
         if attachment is None:
             return SendResult(success=False, error="MAX media upload failed", retryable=True)
-        return await self._send_payload(chat_id, caption or "", attachments=[attachment])
+        return await self._send_payload(chat_id, caption or "", attachments=[attachment], reply_to=reply_to)
 
     async def _download_url(self, url: str) -> Optional[bytes]:
         if self._http is None:
@@ -1155,12 +1263,15 @@ class MaxAdapter(BasePlatformAdapter):
         *,
         attachments: Optional[list[dict[str, Any]]] = None,
         raw_text: bool = False,
+        reply_to: Optional[str] = None,
     ) -> SendResult:
         if raw_text:
-            return await self._send_chunks(chat_id, [content], fmt=None, attachments=attachments)
+            return await self._send_chunks(
+                chat_id, [content], fmt=None, attachments=attachments, reply_to=reply_to
+            )
         chunks = render_chunks(content, self._settings.format, self.MAX_MESSAGE_LENGTH)
         return await self._send_chunks(
-            chat_id, chunks or [""], fmt=self._settings.api_format, attachments=attachments
+            chat_id, chunks or [""], fmt=self._settings.api_format, attachments=attachments, reply_to=reply_to
         )
 
     @staticmethod
@@ -1640,7 +1751,7 @@ class MaxAdapter(BasePlatformAdapter):
                 return True
             if re.search(rf"(?<![\w@]){re.escape(candidate)}(?![\w@])", lowered):
                 return True
-        link = message.get("link") if isinstance(message.get("link"), dict) else {}
+        link = _linked_reply(message)
         sender = link.get("sender") if isinstance(link.get("sender"), dict) else {}
         if self._bot_id and str(sender.get("user_id") or "") == self._bot_id:
             return True
