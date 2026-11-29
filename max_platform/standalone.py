@@ -7,7 +7,6 @@ token or signed URL from an httpx error never reaches the model transcript.
 
 from __future__ import annotations
 
-import ssl
 from pathlib import Path
 from typing import Any, Optional
 
@@ -16,7 +15,7 @@ from gateway.platforms._shared import send_error
 
 from .api import MaxApi, MaxApiError, response_message_id
 from .formatting import render_chunks
-from .httpclient import new_http_client
+from .httpclient import max_ssl_context, new_http_client
 from .media import UploadTooLarge, upload_file
 from .settings import MaxSettings
 
@@ -35,11 +34,8 @@ async def standalone_send(
     if not settings.token:
         return send_error("MAX_BOT_TOKEN is not set")
 
-    verify = ssl.create_default_context()
-    if settings.ca_cert_path and settings.ca_cert_path.exists():
-        verify.load_verify_locations(cafile=str(settings.ca_cert_path))
     client = new_http_client(
-        verify=verify,
+        verify=max_ssl_context(settings.ca_cert_path),
         timeout=httpx.Timeout(
             connect=15.0, read=settings.http_timeout, write=settings.http_timeout, pool=15.0
         ),

@@ -38,6 +38,7 @@ class MaxState:
     marker: Any = None
     bot_id: Optional[str] = None
     recent: dict[str, float] = field(default_factory=dict)
+    last_poll_at: float | None = None
 
 
 class MaxStateStore:
@@ -64,7 +65,13 @@ class MaxStateStore:
                         continue
         marker = raw.get("marker")
         bot_id = str(raw.get("bot_id") or "") or None
-        return MaxState(marker=marker, bot_id=bot_id, recent=_prune(recent))
+        poll_time = raw.get("last_poll_at")
+        last_poll_at = (
+            float(poll_time)
+            if type(poll_time) in (float, int) and 0 < poll_time <= time.time() + 86400
+            else None
+        )
+        return MaxState(marker=marker, bot_id=bot_id, recent=_prune(recent), last_poll_at=last_poll_at)
 
     def save_sync(self, state: MaxState) -> None:
         state.recent = _prune(state.recent)
@@ -73,6 +80,7 @@ class MaxStateStore:
             "bot_id": state.bot_id,
             "marker": state.marker,
             "saved_at": time.time(),
+            "last_poll_at": state.last_poll_at,
             "recent": [[key, ts] for key, ts in state.recent.items()],
         }
         try:

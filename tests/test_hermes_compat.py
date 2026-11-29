@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import ssl
 import sys
 import time
 from contextlib import suppress
@@ -16,9 +17,11 @@ import hermes_yaml
 import httpx
 import pytest
 from gateway.config import Platform, load_gateway_config
+from gateway.display_config import resolve_display_setting
 from gateway.platform_registry import platform_registry
 from gateway.platforms.event import MessageType
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+from hermes_cli.config_effective import load_user_config_effective
 from hermes_cli.plugins import get_plugin_manager
 
 from max_platform.formatting import render_chunks
@@ -83,6 +86,90 @@ def test_env_discovers_and_enables_installed_max(env_max):
     assert entry.allowed_users_env == "MAX_ALLOWED_USERS"
     assert entry.cron_deliver_env_var == "MAX_HOME_CHANNEL"
     assert entry.standalone_sender_fn is not None
+
+
+@pytest.mark.parametrize(
+    ("enabled", "max_override", "expected"), [(True, None, True), (True, False, False), (False, True, False)]
+)
+def test_installed_max_inherits_gateway_streaming(installed_max, enabled, max_override, expected):
+    config = {"plugins": {"enabled": ["max-platform"]}, "streaming": {"enabled": enabled}}
+    if max_override is not None:
+        config["display"] = {"platforms": {"max": {"streaming": max_override}}}
+    installed_max.write_text(hermes_yaml.safe_dump(config), encoding="utf-8")
+    gateway = load_gateway_config()
+    assert platform_registry.get("max") is not None
+    display = load_user_config_effective(installed_max)
+    assert gateway.streaming.enabled_for(resolve_display_setting(display, "max", "streaming")) is expected
+    assert resolve_display_setting(display, "max", "interim_assistant_messages") is False
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected", "exit_code"),
+    [
+        ("missing", "Токен: отсутствует", 1),
+        ("tls", "TLS: проверка сертификата не прошла", 1),
+        ("unauthorized", "Токен: MAX отклонил запрос /me (HTTP 401)", 1),
+        ("polling", "Webhook: подписок нет", 0),
+        ("webhook", "Webhook: активен", 1),
+    ],
+)
+def test_installed_doctor_reports_safe_connection_status(
+    installed_max, monkeypatch, capsys, kind, expected, exit_code
+):
+    installed_max.write_text(
+        "plugins:\n  enabled: [max-platform]\nstreaming:\n  enabled: true\n", encoding="utf-8"
+    )
+    if kind != "missing":
+        monkeypatch.setenv("MAX_BOT_TOKEN", TOKEN)
+    monkeypatch.setenv("MAX_ALLOWED_USERS", USER_ID)
+    config = load_gateway_config()
+    command = get_plugin_manager()._cli_commands["max-doctor"]["handler_fn"]
+    module = sys.modules[command.__module__]
+    settings = module.MaxSettings.from_config(config.platforms.get(Platform("max")))
+    settings.state_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.state_path.write_text(
+        json.dumps({"last_poll_at": 1_700_000_000, "marker": "secret-marker", "bot_id": "private-bot-id"}),
+        encoding="utf-8",
+    )
+    requests = []
+
+    def max_api(request):
+        assert request.headers["authorization"] == TOKEN
+        assert request.method == "GET"
+        requests.append(request.url.path)
+        if request.url.path == "/me":
+            if kind == "tls":
+                raise httpx.ConnectError("private message") from ssl.SSLCertVerificationError(
+                    "private certificate"
+                )
+            if kind == "unauthorized":
+                return httpx.Response(401, json={"message": "private message"})
+            return httpx.Response(200, json={"user_id": "private-bot-id"})
+        assert request.url.path == "/subscriptions"
+        subscriptions = [{"url": "https://example.test/private-path"}] if kind == "webhook" else []
+        return httpx.Response(200, json={"subscriptions": subscriptions})
+
+    monkeypatch.setattr(
+        module, "new_http_client", lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(max_api))
+    )
+    if exit_code:
+        with pytest.raises(SystemExit) as exc:
+            command(None)
+        assert exc.value.code == exit_code
+    else:
+        command(None)
+
+    output = capsys.readouterr().out
+    assert expected in output
+    assert "Стриминг для MAX: включён" in output
+    assert "Последний успешный опрос (UTC): 2023-11-14T22:13:20+00:00" in output
+    assert all(
+        value not in output for value in (TOKEN, USER_ID, "private-", "secret-marker", "private message")
+    )
+    expected_requests = [] if kind == "missing" else ["/me"]
+    if kind in {"polling", "webhook"}:
+        expected_requests.append("/subscriptions")
+    assert requests == expected_requests
 
 
 def test_env_credentials_do_not_enable_an_unapproved_plugin(installed_max, monkeypatch):
@@ -191,6 +278,7 @@ async def test_gateway_handles_max_update_and_sends_formatted_reply(
     assert "print('&lt;value&gt;')" in payload["text"]
     state = json.loads((installed_max.parent / "max" / "state.json").read_text(encoding="utf-8"))
     assert state["marker"] == 42
+    assert state["last_poll_at"] >= now_ms / 1000
     assert [key for key, _timestamp in state["recent"]] == ["msg:allowed"]
 
 

@@ -19,7 +19,7 @@ long polling, текст, медиа в обе стороны, группы, к�
 
 Понадобятся настроенный [Hermes Agent](https://github.com/NousResearch/hermes-agent), Git и токен бота из
 [кабинета MAX для бизнеса](https://business.max.ru/self). В примерах ниже используется стабильный
-[релиз `v1.1.0`](https://github.com/zaharinea/hermes-max-plugin/releases/tag/v1.1.0).
+[релиз `v1.1.1`](https://github.com/zaharinea/hermes-max-plugin/releases/tag/v1.1.1).
 
 ### 1. Добавьте корневой сертификат
 
@@ -41,7 +41,7 @@ curl -fsSL https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt \
 Hermes принимает полный SHA коммита. Получите его из тега релиза и установите плагин:
 
 ```sh
-max_plugin_tag=v1.1.0
+max_plugin_tag=v1.1.1
 max_plugin_sha=$(git ls-remote --exit-code https://github.com/zaharinea/hermes-max-plugin.git \
   "refs/tags/$max_plugin_tag" "refs/tags/$max_plugin_tag^{}" | awk 'END { print $1 }')
 test -n "$max_plugin_sha" &&
@@ -66,7 +66,7 @@ MAX_ALLOWED_USERS=111111111
 
 ```sh
 hermes plugins doctor "${HERMES_HOME:-$HOME/.hermes}/plugins/max-platform" --ci
-hermes gateway status --deep
+hermes max-doctor
 ```
 
 ### Обновление
@@ -74,7 +74,7 @@ hermes gateway status --deep
 Выберите тег в [списке релизов](https://github.com/zaharinea/hermes-max-plugin/releases) и выполните:
 
 ```sh
-max_plugin_tag=v1.1.0
+max_plugin_tag=v1.1.1
 max_plugin_sha=$(git ls-remote --exit-code https://github.com/zaharinea/hermes-max-plugin.git \
   "refs/tags/$max_plugin_tag" "refs/tags/$max_plugin_tag^{}" | awk 'END { print $1 }')
 test -n "$max_plugin_sha" &&
@@ -97,11 +97,18 @@ gateway:
       reply_to_mode: first
 streaming:
   enabled: true
-  transport: edit
 ```
 
 Плагин обновляет первое сообщение на месте. Если ответ длиннее лимита MAX, продолжение приходит после завершения генерации.
+Чтобы выключить стриминг только для MAX, задайте `display.platforms.max.streaming: false`.
 Примените настройки командой `hermes gateway restart`.
+
+## Диагностика MAX
+
+Запустите `hermes max-doctor` в том же профиле, в котором работает бот. Команда показывает настройки профиля,
+последнее состояние MAX в шлюзе, время успешного опроса и статус стриминга. Запросы к MAX проверяют сертификат,
+токен и активную подписку webhook. Время последнего опроса появится после первого успешного опроса на `v1.1.1`.
+Отчёт можно приложить к баг-репорту. В отчёт входят только имя профиля, время и результаты проверок.
 
 ## Переменные
 
